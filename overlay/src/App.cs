@@ -15,9 +15,15 @@ using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 using Media = System.Windows.Media;
 
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
+[assembly: System.Reflection.AssemblyTitle("netmode overlay")]
+[assembly: System.Reflection.AssemblyProduct("netmode overlay")]
+[assembly: System.Reflection.AssemblyDescription("netmode's game WAN ping and state on top of the game")]
+
 namespace NetmodeOverlay
 {
-	/// <summary>Netmode ping overlay: the game WAN ping that netmode measures on the router, on top of the game.
+	/// <summary>netmode overlay: the game WAN ping that netmode measures on the router, and netmode's state (mode,
+	/// match, game traffic, the relay's limit, the other WANs), on top of the game.
 	/// Lives in the tray; shows (and has the router measure) only while the game runs, unless told otherwise.
 	/// Ctrl+Alt+O turns it on and off. Arguments: --demo (made-up pings), --router host (the router, saved),
 	/// --snapshot file.png (every state drawn into a picture, nothing shown), --snapshot-live file.png (5 s of the
@@ -30,7 +36,7 @@ namespace NetmodeOverlay
 		static Forms.NotifyIcon tray;
 		static HwndSource keys;
 		static bool gameRunning, hotkey;
-		static Forms.ToolStripMenuItem miOn, miOnly, miMove, miDetails, miGraph, miRouter, miStartup;
+		static Forms.ToolStripMenuItem miOn, miOnly, miMove, miDetails, miGraph, miMode, miTraffic, miRelay, miWans, miRouter, miStartup;
 		static Forms.ToolStripMenuItem[] miSizes, miBoxes;
 		static readonly double[] Sizes = { 0.8, 1, 1.25, 1.5, 2 };
 		static readonly double[] Boxes = { 0, 0.35, 0.55, 0.75 };
@@ -53,7 +59,7 @@ namespace NetmodeOverlay
 				if (Arg("--router") is string r) { set.Router = r; set.Save(); }
 				var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
 				app.DispatcherUnhandledException += (s, e) => e.Handled = true;   // an overlay must not pop up errors over a game
-				feed = new Feed(() => set.Router, demo);
+				feed = new Feed(() => set.Router, () => set.RelayLine, demo);
 				feed.Start();
 
 				if (live != null)
@@ -68,7 +74,7 @@ namespace NetmodeOverlay
 
 				win = new OverlayWindow(set);
 				win.MovingChanged += () => { Menu(); Tick(); };
-				tray = new Forms.NotifyIcon { Icon = TrayIcon(), Text = "Netmode ping overlay", ContextMenuStrip = BuildMenu(), Visible = true };
+				tray = new Forms.NotifyIcon { Icon = TrayIcon(), Text = "netmode overlay", ContextMenuStrip = BuildMenu(), Visible = true };
 				tray.DoubleClick += (s, e) => Toggle();
 				Hotkey();
 				Menu();
@@ -82,7 +88,7 @@ namespace NetmodeOverlay
 				CheckGame();
 				Tick();
 				if (fresh || demo)
-					tray.ShowBalloonTip(6000, "Netmode ping overlay", (set.OnlyWithGame && !demo ? "It shows over THE FINALS while the game runs. " : "") +
+					tray.ShowBalloonTip(6000, "netmode overlay", (set.OnlyWithGame && !demo ? "It shows over THE FINALS while the game runs. " : "") +
 						"Ctrl+Alt+O turns it on and off; right-click this icon to move it or change its size.", Forms.ToolTipIcon.Info);
 				app.Run();
 
@@ -106,7 +112,7 @@ namespace NetmodeOverlay
 			}
 			else if (win.IsVisible) win.Hide();
 			string state = !set.Enabled ? "off (Ctrl+Alt+O)" : !show ? "waiting for the game" : r.Lost ? "lost" : r.Now != null ? Math.Round(r.Now.Value) + " ms" : "…";
-			string text = "Netmode overlay · " + state;
+			string text = "netmode overlay · " + state;
 			tray.Text = text.Length > 63 ? text.Substring(0, 63) : text;
 			if (miRouter != null)
 				miRouter.Text = "Router: " + (string.IsNullOrEmpty(r.Router) ? "looking…" : r.Router) + (set.Router.Length == 0 ? " (default gateway)" : "") +
@@ -118,9 +124,16 @@ namespace NetmodeOverlay
 			bool was = gameRunning;
 			try
 			{
-				var ps = Process.GetProcessesByName(set.Game);
-				gameRunning = ps.Length > 0;
-				foreach (var p in ps) p.Dispose();
+				// the game's process, or a build of it named "<game>-…" (THE FINALS also runs as Discovery-d.exe)
+				var ps = Process.GetProcesses();
+				gameRunning = false;
+				foreach (var p in ps)
+				{
+					var n = p.ProcessName;
+					if (n.Equals(set.Game, StringComparison.OrdinalIgnoreCase) ||
+					    n.StartsWith(set.Game + "-", StringComparison.OrdinalIgnoreCase)) gameRunning = true;
+					p.Dispose();
+				}
 			}
 			catch (Exception) { gameRunning = false; }
 			if (was != gameRunning) Tick();
@@ -139,7 +152,9 @@ namespace NetmodeOverlay
 		static Forms.ContextMenuStrip BuildMenu()
 		{
 			var m = new Forms.ContextMenuStrip();
-			miOn = Item(m, "Show the ping overlay (Ctrl+Alt+O)", Toggle);
+			var head = Item(m, "netmode overlay", null);
+			head.Enabled = false;
+			miOn = Item(m, "Show the overlay (Ctrl+Alt+O)", Toggle);
 			miOnly = Item(m, "Only while THE FINALS runs", () => { set.OnlyWithGame = !set.OnlyWithGame; Changed(); });
 			m.Items.Add(new Forms.ToolStripSeparator());
 			miMove = Item(m, "Move the overlay", () => win.SetMoving(!win.Moving));
@@ -149,8 +164,16 @@ namespace NetmodeOverlay
 			var box = new Forms.ToolStripMenuItem("Background");
 			miBoxes = Boxes.Select((v, i) => Sub(box, new[] { "None (text shadow only)", "Light", "Medium", "Dark" }[i], () => { set.Backdrop = v; Changed(); })).ToArray();
 			m.Items.Add(box);
-			miDetails = Item(m, "Game WAN, loss and jitter line", () => { set.Details = !set.Details; Changed(); });
-			miGraph = Item(m, "Last 60 s graph", () => { set.Graph = !set.Graph; Changed(); });
+			var lines = new Forms.ToolStripMenuItem("Show");
+			miGraph = Sub(lines, "Last 60 s graph", () => { set.Graph = !set.Graph; Changed(); });
+			miDetails = Sub(lines, "Game WAN, loss and jitter", () => { set.Details = !set.Details; Changed(); });
+			miMode = Sub(lines, "Mode, match time and region", () => { set.ModeLine = !set.ModeLine; Changed(); });
+			miTraffic = Sub(lines, "Game traffic", () => { set.TrafficLine = !set.TrafficLine; Changed(); });
+			miRelay = Sub(lines, "Relay limit (asks the relay every 10 s, ~0.5-1 MB an hour)", () => { set.RelayLine = !set.RelayLine; Changed(); });
+			miWans = Sub(lines, "Other WANs' pings", () => { set.WansLine = !set.WansLine; Changed(); });
+			foreach (Forms.ToolStripMenuItem i in lines.DropDownItems) i.CheckOnClick = false;
+			lines.DropDown.Closing += (s, e) => { if (e.CloseReason == Forms.ToolStripDropDownCloseReason.ItemClicked) e.Cancel = true; };   // stays open to tick several
+			m.Items.Add(lines);
 			m.Items.Add(new Forms.ToolStripSeparator());
 			miRouter = Item(m, "Router: …", null);
 			miRouter.Enabled = false;
@@ -184,10 +207,14 @@ namespace NetmodeOverlay
 			miMove.Text = win.Moving ? "Lock the overlay here" : "Move the overlay";
 			miDetails.Checked = set.Details;
 			miGraph.Checked = set.Graph;
+			miMode.Checked = set.ModeLine;
+			miTraffic.Checked = set.TrafficLine;
+			miRelay.Checked = set.RelayLine;
+			miWans.Checked = set.WansLine;
 			for (int i = 0; i < Sizes.Length; i++) miSizes[i].Checked = Math.Abs(set.Scale - Sizes[i]) < 0.01;
 			for (int i = 0; i < Boxes.Length; i++) miBoxes[i].Checked = Math.Abs(set.Backdrop - Boxes[i]) < 0.01;
 			miStartup.Checked = Startup();
-			miOn.Text = "Show the ping overlay" + (hotkey ? " (Ctrl+Alt+O)" : "");
+			miOn.Text = "Show the overlay" + (hotkey ? " (Ctrl+Alt+O)" : "");
 		}
 
 		static Forms.ToolStripMenuItem Item(Forms.ContextMenuStrip m, string text, Action a)

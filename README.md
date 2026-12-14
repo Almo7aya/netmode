@@ -20,7 +20,8 @@ plentiful but each one's latency collapses as soon as somebody downloads on it.
 | Everyone else, plus the gaming devices' TCP / QUIC | **every WAN except the game WAN** | **every WAN** |
 
 (With `game_all_traffic` on, *everything* the gaming devices send uses the game WAN, so a game's backend and its
-match server see the same public IP.)
+match server see the same public IP. Their voice chat — `voice_port`, Discord's by default — takes the game WAN
+too, without counting as a game.)
 
 - **Detection** — every 10 s netmode reads the gaming devices' UDP uploads to the **game ports** (`game_port`, by
   default 7777: The Finals' match servers) from conntrack. Nothing else counts: a VPN tunnel, voice chat or a
@@ -45,6 +46,14 @@ match server see the same public IP.)
 - **Live data** — a sampler records each gaming device's UDP upload and download every second (last 15 min) and,
   while a dashboard is open, pings through the game WAN once per second; the daemon keeps 3 h of 10 s points and
   every probe round.
+- **More games** — besides the main game (`game_port`), `config game` sections add games with their own ports,
+  UDP or **TCP**, and their **own game WAN**: e.g. Minecraft on a Realm in another region than the main game's
+  servers, where the main game's relay would be a detour. Each game's traffic always takes its own game WAN, from
+  its first packet (a TCP connection can't move once it runs, so it is never moved). The game that plays is the
+  **active** one: game mode keeps everyone else off *its* WAN, and the probes, the live ping, the overlay and the
+  reports ("Minecraft session over") follow it. Once a more game's session is over (`hold` s without its traffic),
+  the main game is the active one again, ready for its next match. With `gw_mode auto` a game picks the candidate with the best ping
+  to its own server each time it gets a new server (a Realm moves when it restarts), later between sessions.
 
 ## Mobile data
 
@@ -54,7 +63,7 @@ Measurements cost data on metered WANs, so netmode measures at full rate only wh
 | | Active | Otherwise |
 |---|---|---|
 | WAN probe rounds (~12 KB per WAN for a Google Cloud region, ~1 KB for AWS, 10 small pings otherwise) | every 60 s | every 15 min |
-| 1 ping per second for the live graph (~0.6 MB/h) | while a dashboard or the ping overlay is open | off |
+| 1 ping per second for the live graph (~0.6 MB/h) | while a dashboard or the netmode overlay is open | off |
 | 5 pings every 10 s for match reports and lag alerts (~0.3 MB/h) | yes | off |
 | Telegram bot (~8 KB per poll) | long polling | one check every 5 min (~2 MB/day) |
 
@@ -131,9 +140,11 @@ and adds the detour to the server's latency; what it can buy is resilience again
   are hidden and the charts are sized to the window, so everything fits without scrolling (press F11 for a full
   browser window; ✕ goes back). With `relay_dash` set, the relay's last 24 h from the VPS and its latest join sit in
   one line above the charts.
-- **Ping overlay** (`overlay/`, a Windows app) — the game WAN ping on top of the game while it runs, from
-  `/cgi-bin/netmode-ping` (read-only, no login, LAN only; asking keeps the 1 s ping going for 10 s, without the
-  relay status fetches of an open dashboard). See [overlay/README.md](overlay/README.md).
+- **netmode overlay** (`overlay/`, a Windows app; **⬇ Overlay** on the dashboard downloads it from the router) —
+  on top of the game while it runs: the game WAN ping with the last minute, game mode and the match's time, the
+  server's region, game traffic, a relay's limit and the other WANs' round trips. It reads
+  `/cgi-bin/netmode-ping` (read-only, no login, LAN only; asking keeps the 1 s ping going for 10 s, and the relay's
+  status is fetched at most every 10 s). See [overlay/README.md](overlay/README.md).
 - **Services → Netmode → Match reports** — median ping per game WAN, a dot per match, the full list with each
   match's server region, filter by device.
 - **Services → Netmode → Settings** — everything below, including picking the gaming devices from the LAN's known hosts.
@@ -199,9 +210,11 @@ netmode matches [n]         the last n match reports
 | `label` (list) | interface names | display names for the dashboard, match reports and Telegram, `wan:name` (e.g. `wan1:Fibre`) |
 | `relay_status` (list) | — | `wan:url` of a relay's status page (JSON: `cap`, `floor`, `ceiling`, `sending` in kbit/s, `ping`, `baseline` in ms, `busy`; an adaptive limiter can add `mode`, `capacity`, `queue`), shown as a tile while that relay is the game WAN; fetched every 2 s while a dashboard is open |
 | `relay_dash` (list) | — | `wan:http://host:8790/#p=<id>`: the relay's page on its VPS dashboard (relay-dash). The dashboard gets a card with the last 24 h as the VPS measured them (joins that worked, matches, ping in matches, lag spikes, data, the latest joins) and the match reports list every join of the last 30 days, failed ones too (netmode itself only records matches). Fetched through the relay at most once a minute per range (~3 KB), only while a page shows it (`ubus call netmode vps`) |
-| `relay_engarde` (list) | — | `wan:/etc/engarde/client.yml`: a relay that rides [engarde](https://github.com/porech/engarde) over several WANs, and its engarde client config (`dstAddr`, `interfaceLabels`). `netmode-relaywatch` reads the engarde flows from conntrack every 10 s; when one WAN sends but gets nothing back for 30 s while another does (a stale NAT mapping in a 4G router, typically), the relay quietly rides on the others alone, so it restarts engarde (`/etc/init.d/engarde restart`, new sockets; the relay pauses 1–2 s) and says on Telegram (`alert`) whether every WAN answers again. During a match or a join through the relay it only alerts and restarts once that is over; a restart that did not help is retried after an hour. Only the first entry is watched |
+| `relay_engarde` (list) | — | `wan:/etc/engarde/client.yml`: a relay that rides [engarde](https://github.com/porech/engarde) over several WANs, and its engarde client config (`dstAddr`, `interfaceLabels`). `netmode-relaywatch` reads the engarde flows from conntrack every 10 s; when one WAN sends but gets nothing back for 30 s while another does (a stale NAT mapping in a 4G router, typically), the relay quietly rides on the others alone, so it restarts that relay's engarde client (its procd instance, named after the config file; new sockets, the relay pauses 1–2 s, the other relays keep running) and says on Telegram (`alert`) whether every WAN answers again. During a match or a join through the relay it only alerts and restarts once that is over; a restart that did not help is retried after an hour. One watcher per entry. Each client's `excludedInterfaces` must list every other tunnel (the other relays included): engarde adds any interface with an address as a path, so a relay would otherwise ride inside another |
 | `move_flows` | `1` | move running matches when the game WAN changes |
-| `game_port` (list) | `7777` | the games' UDP ports, `port` or `port-port`: only UDP from the gaming devices to these counts for game mode and the match reports, and only it goes to the game WAN (everything else, VPN tunnels and voice chat included, uses every WAN) |
+| `game_port` (list) | `7777` | the games' UDP ports, `port` or `port-port`: only UDP from the gaming devices to these counts for game mode and the match reports, and it goes to the game WAN (everything else, VPN tunnels included, uses every WAN) |
+| `voice_port` (list) | `19294-19344` | voice chat's UDP ports (Discord's voice servers): the gaming devices' UDP to them takes the game WAN with the game (on a relay: its resilience, away from everyone else's traffic), but never counts as a game — a call alone doesn't start game mode |
+| `voice_wan` | — | a WAN for voice chat instead (e.g. `wan1`: straight out, not through a relay game WAN abroad, the other WANs as fallback), or `game`: the WAN of the game being played (or played last), and when that is a relay, the best of the WANs it rides on (`depends`; average ping + loss of the latest probe round, switching after `rounds` rounds `margin` ms better), never the relay itself; the running call moves along (it reconnects in a few seconds); empty: with the main game |
 | `thresh` | `8000` | bytes uploaded to the game ports per interval that start game mode |
 | `match_thresh` | `50000` | UDP bytes per interval that count as a match (reports) |
 | `interval` | `10` | seconds between measurements |
@@ -219,6 +232,30 @@ netmode matches [n]         the last n match reports
 | `telegram_user` (list) | — | `@usernames` / user ids allowed to use the bot and to pair a private chat (empty: anyone in the chat) |
 | `notify` (list) | `mode gw match alert suggest` | events to send: `mode`, `gw`, `match`, `alert`, `suggest`, `start` |
 | `alert_ping` / `alert_loss` / `alert_after` / `alert_cooldown` | `200` / `20` / `3` / `300` | lag alert: ping ms or loss % for N intervals during a match; at most one per cooldown s |
+| `game_name` | — | the main game's name in the messages when there are more games |
+
+More games, one `config game '<id>'` section each (LuCI: Settings → More games); adding, removing or changing
+ports rebuilds the mwan3 rules:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `name` | the id | shown on the dashboard, in the overlay and in Telegram messages |
+| `proto` | `udp` | `udp` or `tcp` |
+| `port` (list) | — | its server ports, `port` or `port-port` (Minecraft Java servers: `25565`; Realms: `30000-30999` — a Realm moves to another server and port when it restarts or wakes up, seen 30316 and 30321; find a game's connection in `conntrack -L -p tcp` while connected) |
+| `gw_mode` | `auto` | its game WAN: `auto` (best ping to its server among `cands`: TCP games by the average, UDP ones by the 20th percentile) or a WAN |
+| `cands` (list) | the normal `wans` | WANs `auto` chooses from |
+| `thresh` / `match_thresh` / `learn_min` | the main game's `thresh` / its `thresh` / its `thresh` | playing / session report / learning its server, bytes uploaded per interval (Minecraft: 15–35 KB per 10 s while playing) |
+
+```
+config game 'minecraft'
+	option name 'Minecraft'
+	option proto 'tcp'
+	list port '25565'
+	list port '30000-30999'
+	option gw_mode 'auto'
+	option thresh '4000'
+	option match_thresh '8000'
+```
 
 ## API
 
@@ -260,17 +297,24 @@ files/                                         installed as-is on the router
     └── view/status/include/15_netmode.js      Overview widget
 install.sh, uninstall.sh                       run on the router
 deploy.ps1, deploy.sh                          copy + install from a PC
-overlay/                                       the ping overlay for Windows (build.ps1 -> dist\NetmodeOverlay.exe)
+overlay/                                       the netmode overlay for Windows (build.ps1 -> dist\NetmodeOverlay.exe)
 ```
 
 Runtime data lives in `/var/run/netmode/` (state, live samples, history) and `/etc/netmode/` (game WAN, probe
-target, game region, cloud address ranges, match reports, mwan3 backups).
+target, game region — `gw`, `target`, `region` for the main game, `gw.<id>`, `target.<id>`, `region.<id>` for each of
+the more games, `active` for the current game, `last` for the one that played last — cloud address ranges, match reports, mwan3 backups).
 
 ## Known limits
 
 - Connections keep the WAN they started on (mwan3 connmarks): when game mode starts, other devices' running
   downloads stay on the game WAN until they finish; new connections move.
 - The region comparison covers servers in Google Cloud and AWS; others are compared by ping.
+- More games are recognised by their ports only. Minecraft Realms doesn't document its ports and moves a Realm to
+  another server and port when it restarts; `30000-30999` covers the ones seen so far.
+- Changing a game's ports (or the gaming devices, WANs, weights) rebuilds the mwan3 rules; mwan3's restart
+  re-creates its routing tables, which can drop running TCP game connections — change them between sessions.
+- When two games play at the same time, the one that was playing first stays the active one (game mode protects
+  its WAN); the other still uses its own game WAN.
 - The live graph's 1 s ping still targets a router near home: through a relay abroad it overstates the ping (the
   WAN round trips to the game region are the fair comparison).
 - IPv4 only.

@@ -2,7 +2,8 @@
 # netmode — choose how mwan3 shares the WANs (settings: /etc/config/netmode, LuCI: Services > Netmode).
 #   netmode auto | game | all     mode: automatic (default) / always game mode / always all WANs
 #   netmode gw auto | <wan>       game WAN: best of the candidates between matches / lock one now
-#                                 (with move_flows running matches move too; the game freezes ~1 s)
+#                                 (with move_flows running matches move too; the game freezes ~1 s); with more
+#                                 games, the active game's (the one that plays or played last)
 #   netmode status                what is active and the latest measurements
 #   netmode matches [n]           the last n match reports (default 10)
 S=/var/run/netmode/status.json
@@ -18,10 +19,23 @@ case "$1" in
 	gw)
 		wans=$(jsonfilter -i $S -e '@.wans[*]' 2>/dev/null | tr '\n' ' ')
 		case " auto $wans " in *" $2 "*) ;; *) echo "usage: netmode gw auto|$(echo $wans | tr ' ' '|')"; exit 1 ;; esac
-		set_opt gw_mode "$2"; echo "game WAN: $2" ;;
+		# the active game's section: main, or one of the more games
+		sec=$(j @.game); [ -n "$sec" ] && [ "$(uci -q get "netmode.$sec")" = game ] || sec=main
+		uci set "netmode.$sec.gw_mode=$2" && uci commit netmode && kick
+		echo "game WAN$([ "$sec" = main ] || echo " for $(uci -q get "netmode.$sec.name" || echo "$sec")"): $2" ;;
 	status|"")
 		[ -s $S ] && [ -f /var/run/netmode/pid ] || { echo "netmode is not running"; exit 1; }
 		echo "mode            : $(j @.mode) -> now $(j @.state)$([ "$(j @.playing)" = true ] && echo ' (playing)')"
+		# with more games: which one is active (game mode, probes and pings follow it) and every game's own WAN
+		if [ -n "$(j '@.games[1].id')" ]; then
+			g=$(j @.game); gn=$(j @.game_name)
+			echo "game            : ${gn:-$g}$([ "$g" = main ] && echo ' (the main game)')"
+			jsonfilter -i $S -e '@.games[*]' 2>/dev/null | while read -r x; do
+				f() { jsonfilter -s "$x" -e "$1"; }
+				n=$(f @.name); [ -n "$n" ] || n=$(f @.id)
+				printf '  %-14s %-3s -> %s (%s)\n' "$n" "$(f @.proto)" "$(lb "$(f @.gw)")" "$(f @.gw_mode)"
+			done
+		fi
 		echo "game WAN        : $(lb "$(j @.gw)") (selection: $(j @.gw_mode); auto picks among $(j '@.cands[*]' | tr '\n' ' '))"
 		echo "gaming devices  :"
 		jsonfilter -i $S -e '@.devices[*]' 2>/dev/null | while read -r d; do
@@ -48,8 +62,9 @@ case "$1" in
 		tail -n "${2:-10}" /etc/netmode/matches.jsonl 2>/dev/null | while read -r m; do
 			f() { jsonfilter -s "$m" -e "$1"; }
 			lp=$(f @.load_peak); ls=$(f @.load_secs)
-			printf '%s  %-15s %4s min  %-10s %-4s %-12s ping %5s ms  jitter %4s  loss %4s%%  spikes %-3s  up %s MB  down %s MB  load %s\n' \
-				"$(date -d "@$(f @.start)" '+%m-%d %H:%M')" "$(f @.device)" "$(( $(f @.dur) / 60 ))" "$(f @.gw)" "$(f @.provider)" \
+			gn=$(f @.game_name)
+			printf '%s  %s%-15s %4s min  %-10s %-4s %-12s ping %5s ms  jitter %4s  loss %4s%%  spikes %-3s  up %s MB  down %s MB  load %s\n' \
+				"$(date -d "@$(f @.start)" '+%m-%d %H:%M')" "${gn:+[$gn] }" "$(f @.device)" "$(( $(f @.dur) / 60 ))" "$(f @.gw)" "$(f @.provider)" \
 				"$(f @.region_name | tr ' ' '_')" "$(f @.ping)" "$(f @.jitter)" "$(f @.loss)" "$(f @.spikes)" "$(f @.mb)" "$(f @.down_mb)" \
 				"$([ -z "$lp" ] && echo - || { [ "${ls:-0}" -gt 0 ] && echo "peak ${lp} KB/s ${ls} s" || echo "none"; })"
 		done ;;

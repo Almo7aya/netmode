@@ -32,6 +32,11 @@ config netmode 'main'
 	# the games' UDP ports ('port' or 'port-port'): only UDP to these counts as a game (game mode, match reports) and
 	# goes to the game WAN; VPN tunnels, voice chat and everything else don't. The Finals' match servers: 7777
 	list game_port '7777'
+	# voice chat's UDP ports: routed like the game (the game WAN) but never counted as a game. Discord: 19294-19344
+	list voice_port '19294-19344'
+	# ... on their own WAN: a WAN name, or 'game' (the active game's WAN; for a relay the best WAN it rides on, see
+	# depends); empty: with the main game
+	# option voice_wan 'game'
 	# game detection: a device uploads >= thresh bytes to the game ports per interval seconds; game mode ends hold s
 	# later. Low on purpose: a match starts loading at once
 	option thresh '8000'
@@ -80,3 +85,22 @@ config netmode 'main'
 	option alert_loss '20'
 	option alert_after '3'
 	option alert_cooldown '300'
+	# the main game's name in the messages when there are more games (below)
+	# option game_name 'The Finals'
+
+# more games: each with its own ports (udp or tcp) and its own game WAN, e.g. a game whose servers are in another
+# region than the main game's. Its traffic always takes its own game WAN from the first packet (a TCP connection
+# can't move later); while it plays, game mode, the probes, the live ping and the reports follow it. The section
+# name is its id; adding, removing or changing ports rebuilds the mwan3 rules.
+#config game 'minecraft'
+#	option name 'Minecraft'
+#	option proto 'tcp'
+#	# Java servers: 25565; Realms: 30000-30999 (a Realm moves to another server and port when it restarts)
+#	list port '25565'
+#	list port '30000-30999'
+#	# auto: the candidate with the best ping to its server (cands, default: every WAN but the game-only ones) or a WAN
+#	option gw_mode 'auto'
+#	# list cands 'wan2'
+#	# playing: >= thresh bytes uploaded per interval (default: the main game's); session reports at match_thresh
+#	option thresh '4000'
+#	option match_thresh '8000'

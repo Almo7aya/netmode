@@ -171,6 +171,29 @@ return view.extend({
 			return !value || /^[A-Za-z0-9_]+:[0-9]+$/.test(value) ? true : _('Use wan:weight, e.g. wan1:4');
 		};
 
+		o = s.taboption('detect', form.DynamicList, 'voice_port', _('Voice chat ports (UDP)'),
+			_('UDP from the gaming devices to these ports takes the game WAN with the game (on a relay: its resilience, ' +
+			  'away from everyone else\'s traffic) but never counts as a game, so a call alone doesn\'t start game mode. ' +
+			  'Discord\'s voice servers use <code>19294-19344</code>. Changing this rebuilds the mwan3 rules.'));
+		o.placeholder = '19294-19344';
+		o.validate = function(section_id, value) {
+			var m = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(value || '');
+			if (!value) return true;
+			if (!m || +m[1] < 1 || +m[1] > 65535 || (m[2] && (+m[2] < +m[1] || +m[2] > 65535)))
+				return _('Use a port or port-port, e.g. 19294-19344');
+			return true;
+		};
+
+		o = s.taboption('detect', form.Value, 'voice_wan', _('Voice chat WAN'),
+			_('Empty: voice chat takes the game WAN with the game. A WAN: straight out on it (the other WANs as fallback), ' +
+			  'e.g. when the game WAN is a relay abroad and the voice servers are closer. <code>game</code>: the WAN of the ' +
+			  'game being played (or played last); when that is a relay, the best of the WANs it rides on (Depends on), never ' +
+			  'the relay itself — the running call moves along. Changing this rebuilds the mwan3 rules.'));
+		o.placeholder = _('with the game');
+		o.validate = function(section_id, value) {
+			return !value || /^[A-Za-z0-9_]+$/.test(value) ? true : _('Use a WAN name (e.g. wan1) or game');
+		};
+
 		o = s.taboption('detect', form.DynamicList, 'game_port', _('Game ports (UDP)'),
 			_('Only UDP from the gaming devices to these ports is a game: it starts game mode, makes the match reports and ' +
 			  'goes to the game WAN. VPN tunnels, voice chat and everything else don\'t count and stay on every WAN. ' +
@@ -319,6 +342,64 @@ return view.extend({
 				ui.addNotification(null, E('p', r && r.ok ? _('Test message sent.') : _('Not sent: %s').format(r ? r.result : '?')), r && r.ok ? 'info' : 'danger');
 			});
 		};
+
+		// more games: their own ports (UDP or TCP) and their own game WAN, e.g. Minecraft on a Realm far from the main
+		// game's servers. The game that plays is the active one: game mode, probes, pings and reports follow it.
+		var portCheck = function(section_id, value) {
+			var m = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(value || '');
+			if (!value) return true;
+			if (!m || +m[1] < 1 || +m[1] > 65535 || (m[2] && (+m[2] < +m[1] || +m[2] > 65535)))
+				return _('Use a port or port-port, e.g. 25565 or 30000-30999');
+			return true;
+		};
+		s = m.section(form.TypedSection, 'game', _('More games'),
+			_('Games besides the main one (the Game detection tab), each with its own ports and its own game WAN: e.g. ' +
+			  'Minecraft over TCP on a Realm in another region than the main game\'s servers. A game\'s traffic always takes ' +
+			  'its own game WAN, from its first packet (a TCP connection can\'t move later); while it plays, game mode keeps ' +
+			  'everyone else off that WAN, and the probes, the live ping and the reports follow it. Adding, removing or ' +
+			  'changing ports rebuilds the mwan3 rules (a short interruption for everyone).'));
+		s.addremove = true;
+		s.anonymous = false;
+		s.addbtntitle = _('Add a game');
+
+		o = s.option(form.Value, 'name', _('Name'), _('Shown on the dashboard, in the overlay and in Telegram messages.'));
+		o.placeholder = 'Minecraft';
+		o.validate = function(section_id, value) { return !value || /^[^"\\]+$/.test(value) ? true : _('No quotes or backslashes'); };
+
+		o = s.option(form.ListValue, 'proto', _('Protocol'));
+		o.value('tcp', 'TCP');
+		o.value('udp', 'UDP');
+		o.default = 'tcp';
+
+		o = s.option(form.DynamicList, 'port', _('Ports'),
+			_('The server ports, as <code>port</code> or <code>port-port</code>. Minecraft Java servers: <code>25565</code>; Realms: ' +
+			  '<code>30000-30999</code> (a Realm gets another server and port when it restarts or wakes up; seen: 30316, 30321). ' +
+			  'To find a game\'s port: while connected, look for its connection with <code>conntrack -L -p tcp -s &lt;device ip&gt;</code> ' +
+			  'on the router.'));
+		o.placeholder = '25565';
+		o.validate = portCheck;
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'gw_mode', _('Game WAN'),
+			_('Auto: the candidate with the best ping to this game\'s server (picked anew each time it gets a new server, ' +
+			  'otherwise between sessions; TCP games by the average ping, UDP ones by the 20th percentile). A WAN: always that one.'));
+		o.value('auto', _('Auto (best candidate)'));
+		wans.forEach(function(w) { o.value(w, wname(w)); });
+		o.default = 'auto';
+
+		o = s.option(form.MultiValue, 'cands', _('Auto candidates'), _('Empty: every WAN except the game-only ones.'));
+		wans.forEach(function(w) { o.value(w, wname(w)); });
+
+		o = s.option(form.Value, 'thresh', _('Playing threshold (bytes)'),
+			_('This game plays while a gaming device uploads at least this much to its ports per interval. Minecraft: ' +
+			  '15–35 KB per 10 s while playing.'));
+		o.datatype = 'uinteger';
+		o.placeholder = _('as the main game');
+
+		o = s.option(form.Value, 'match_thresh', _('Session threshold (bytes)'),
+			_('A session report (like a match report) covers the time a device uploads at least this much per interval. ' +
+			  'Empty: the playing threshold.'));
+		o.datatype = 'uinteger';
 
 		return m.render();
 	}

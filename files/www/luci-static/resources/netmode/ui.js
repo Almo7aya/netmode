@@ -245,17 +245,50 @@ return baseclass.extend({
 		return s < 3600 ? Math.floor(s / 60) + ':' + pad(s % 60) : Math.floor(s / 3600) + ':' + pad(Math.floor(s / 60) % 60) + ':' + pad(s % 60);
 	},
 
+	// the active game's name (the one that plays, or played last): its game_name, a more game's id, else ''
+	gameName: function(st) {
+		return st.game_name || (st.game && st.game != 'main' ? st.game : '');
+	},
+
+	// "Now playing" / "Ready for" (between sessions: the main game): the game, its own game WAN and every other game's
+	gameTile: function(st, tile) {
+		var self = this, name = this.gameName(st) || _('the game'), games = st.games || [];
+		var mine = games.filter(function(x) { return x.id == (st.game || 'main'); })[0];
+		var others = games.filter(function(x) { return x.id != (st.game || 'main'); });
+		var how = function(x) { return x.gw_mode == 'auto' ? _('auto') : _('locked'); };
+		var last = games.filter(function(x) { return x.id == st.last_played; })[0];
+		last = last ? (last.name || (last.id == 'main' ? _('main game') : last.id)) : '';
+		return tile(st.playing ? _('Now playing') : _('Ready for'), name, '', [
+			mine ? _('on %s (%s) · %s').format(this.wl(st, mine.gw), how(mine), mine.proto.toUpperCase()) : _('on %s').format(this.wl(st, st.gw)),
+			st.playing ? '' : E('div', {}, [ last ? _('nobody playing right now · last played: %s').format(last) : _('nobody playing right now') ]),
+			others.length ? E('div', {}, [ others.map(function(x) {
+				return _('%s → %s').format(x.name || (x.id == 'main' ? _('main game') : x.id), self.wl(st, x.gw));
+			}).join(' · ') ]) : '',
+			st.voice ? E('div', {}, [ _('voice chat → %s').format(this.wl(st, st.voice)) ]) : '' ]);
+	},
+
 	badge: function(st) {
+		var g = this.gameName(st);
 		return st.state == 'game'
-			? E('span', { 'class': 'nm-badge', 'style': 'background:#c0392b' }, [ '🎮 ' + _('Game mode') + ' · ' + this.wl(st, st.gw) ])
+			? E('span', { 'class': 'nm-badge', 'style': 'background:#c0392b' }, [ '🎮 ' + (g ? g + ' · ' : '') + _('Game mode') + ' · ' + this.wl(st, st.gw) ])
 			: E('span', { 'class': 'nm-badge', 'style': 'background:#27ae60' }, [ '🚀 ' + _('All WANs') ]);
 	},
 
 	describe: function(st) {
 		var names = (st.devices || []).map(this.devName).join(', ') || _('the gaming devices');
-		return st.state == 'game'
-			? _('Game WAN %s is reserved for %s; everyone else uses all the other WANs.').format(this.wl(st, st.gw), names)
+		var g = this.gameName(st), more = (st.games || []).filter(function(x) { return x.id != 'main'; });
+		var txt = st.state == 'game'
+			? (g ? _('%s plays: game WAN %s is reserved for %s; everyone else uses all the other WANs.').format(g, this.wl(st, st.gw), names)
+			     : _('Game WAN %s is reserved for %s; everyone else uses all the other WANs.').format(this.wl(st, st.gw), names))
 			: _('Everyone uses every WAN; the game traffic of %s stays on %s.').format(names, this.wl(st, st.gw));
+		// with more games, each one's own game WAN
+		if (more.length) {
+			var self = this, main = (st.games || []).filter(function(x) { return x.id == 'main'; })[0];
+			txt += ' ' + _('Each game on its own WAN: %s.').format([ main ].concat(more).filter(Boolean).map(function(x) {
+				return '%s → %s'.format(x.id == 'main' ? (x.name || _('main game')) : (x.name || x.id), self.wl(st, x.gw));
+			}).join(', '));
+		}
+		return txt;
 	},
 
 	/* Mode and game-WAN buttons. refresh() is called after a change is applied. */
@@ -587,7 +620,14 @@ return baseclass.extend({
 		} else {
 			var full = E('a', { 'class': 'nm-btn', 'href': L.url('admin/services/netmode/monitor'), 'title': _('Full-screen view for a second monitor (F11 for a full browser window)') }, [ '⛶ ' + _('Monitor') ]);
 			root.appendChild(E('div', { 'class': 'nm-card' }, [ E('h3', {}, [ _('Network mode'), live ]), bar, tiles ]));
-			root.appendChild(E('div', { 'class': 'nm-card' }, [ E('h3', {}, [ _('Graphs'), E('span', { 'class': 'nm-seg', 'style': 'margin:0' }, [ rangeBox, full ]) ]) ].concat(cellNodes)));
+			// the netmode overlay (Windows): the ping and netmode's state on top of the game; offered when the router has
+			// a copy (deploy.ps1 builds it and install.sh puts it in /www/netmode/)
+			var overlay = E('a', { 'class': 'nm-btn', 'href': '/netmode/NetmodeOverlay.exe', 'download': 'NetmodeOverlay.exe', 'style': 'display:none',
+				'title': _('netmode overlay for Windows: the game WAN ping, the mode, the match, game traffic, the relay\'s limit and the other WANs on top of the game (shows while THE FINALS runs; Ctrl+Alt+O)') },
+				[ '⬇ ' + _('Overlay') ]);
+			if (window.fetch)
+				fetch('/netmode/NetmodeOverlay.exe', { method: 'HEAD', cache: 'no-store' }).then(function(r) { if (r.ok) overlay.style.display = ''; }).catch(function() {});
+			root.appendChild(E('div', { 'class': 'nm-card' }, [ E('h3', {}, [ _('Graphs'), E('span', { 'class': 'nm-seg', 'style': 'margin:0' }, [ rangeBox, full, overlay ]) ]) ].concat(cellNodes)));
 			root.appendChild(vpsCard);
 		}
 		var drawVps = function(v) {
@@ -629,7 +669,7 @@ return baseclass.extend({
 				bar.replaceChildren(E('em', {}, [ _('netmode is not running (/etc/init.d/netmode start)') ]));
 				return;
 			}
-			var key = JSON.stringify([ st.mode, st.state, st.gw, st.gw_mode, st.wans, st.labels, st.cands, st.move_flows, st.probe, st.target,
+			var key = JSON.stringify([ st.mode, st.state, st.game, st.game_name, st.playing, st.gw, st.gw_mode, st.wans, st.labels, st.cands, st.move_flows, st.probe, st.target,
 				(st.devices || []).map(function(x) { return [ x.ip, x.name, x.playing ]; }) ]);
 			if (key == d.key) return;
 			d.key = key;
@@ -667,10 +707,14 @@ return baseclass.extend({
 			var devs = st.devices || [];
 			var total = devs.reduce(function(a, x) { return a + (rate(x.ip) || 0); }, 0), totalDown = devs.reduce(function(a, x) { return a + (rate(x.ip, 'down') || 0); }, 0);
 			var pingNow = last && p != null ? (last.ping != null ? String(Math.round(last.ping)) : _('lost')) : (p && p.avg != null ? String(Math.round(p.avg)) : '—');
+			// a more game's "match" is a session (Minecraft on a Realm)
+			var mt = st.game && st.game != 'main' ? _('Session') : _('Match');
 			var match = st.match
-				? tile(_('Match'), nm.dur(now - st.match.start), '', [ _('since %s · on %s').format(nm.hhmm(st.match.start), gw) ])
-				: tile(_('Match'), '—', '', [ _('no match running · '), E('a', { 'href': L.url('admin/services/netmode/matches') }, [ _('reports') ]) ]);
-			var devTile = tile(_('Gaming devices · UDP'), '↑ ' + kbs(total) + '  ↓ ' + kbs(totalDown), 'KB/s', devs.length ? devs.map(function(x) {
+				? tile(mt, nm.dur(now - st.match.start), '', [ _('since %s · on %s').format(nm.hhmm(st.match.start), gw) ])
+				: tile(mt, '—', '', [ st.game && st.game != 'main' ? _('no session running · ') : _('no match running · '),
+					E('a', { 'href': L.url('admin/services/netmode/matches') }, [ _('reports') ]) ]);
+			var gameTile = nm.gameTile(st, tile);
+			var devTile = tile(_('Gaming devices · game traffic'), '↑ ' + kbs(total) + '  ↓ ' + kbs(totalDown), 'KB/s', devs.length ? devs.map(function(x) {
 				return E('div', {}, [ nm.devName(x) + ': ↑ ' + kbs(rate(x.ip)) + ' · ↓ ' + kbs(rate(x.ip, 'down')) + ' KB/s' + (x.playing ? ' · ' + _('playing') : '') ]);
 			}) : [ E('a', { 'href': L.url('admin/services/netmode/settings') }, [ _('pick your gaming devices in Settings') ]) ]);
 			// the game WAN relay's own status page (relay_status): the limiter's cap toward this router. An adaptive
@@ -686,6 +730,7 @@ return baseclass.extend({
 				rl.ping != null ? E('div', {}, [ _('tunnel ping %d ms (unloaded %d)').format(rl.ping, rl.baseline) ]) : '' ]) : null;
 			if (kiosk) {
 				var kt = [
+					gameTile,
 					tile(_('Ping now'), pingNow, pingNow == '—' || pingNow == _('lost') ? '' : 'ms', [ _('via %s · 1 ping per second').format(gw) ]),
 					tile(_('Avg · 60 s'), s.avg != null ? String(Math.round(s.avg)) : '—', s.avg != null ? 'ms' : '', [ _('10 s median on the graph') ]),
 					tile(_('Jitter · loss · 60 s'), s.jitter != null ? s.jitter.toFixed(1) : '—', 'ms', [ _('loss %s %%').format(s.loss != null ? s.loss.toFixed(1) : '—') ]),
@@ -695,6 +740,7 @@ return baseclass.extend({
 			}
 			else
 				tiles.replaceChildren(
+					gameTile,
 					tile(_('Game WAN ping'), pingNow, pingNow == '—' || pingNow == _('lost') ? '' : 'ms',
 						[ s.avg != null ? _('last 60 s: avg %d ms · jitter %.1f ms · loss %d %%').format(Math.round(s.avg), s.jitter || 0, Math.round(s.loss)) : '',
 						  E('div', {}, [ _('via %s to %s').format(gw, st.target) ]) ]),
@@ -817,7 +863,7 @@ return baseclass.extend({
 				marks: mstart ? [ { ts: mstart, label: _('match start') } ] : [], title: '↓ ' + _('download'), series: udpSeries('down', downColor, '6 3') });
 			var c2u = nm.chart({ W: udpW, H: udpH - downH, frame: frame(), unit: 'KB/s', zero: true, robust: true, minSpan: 2, bands: bands,
 				marks: mstart ? [ { ts: mstart } ] : [], thresh: levels, title: '↑ ' + _('upload (game detection)'), series: udpSeries('dev', upColor, null) });
-			head(cells.udp, _('Gaming devices UDP traffic'), _('KB/s · 10 s average · game detection counts the upload · DNS, NTP, QUIC and LAN not counted'),
+			head(cells.udp, _('Gaming devices game traffic'), _('KB/s · 10 s average · game detection counts the upload · only traffic to the games\' ports'),
 				'↑ ' + kbs(totalUp) + '  ↓ ' + kbs(totalDown), 'KB/s',
 				mKB > gmKB && topNow >= mKB ? _('upload at match level') : topNow >= gmKB ? _('upload at game mode level (lobby, loading)') : _('upload below the game mode level'));
 			var uleg = [];

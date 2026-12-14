@@ -16,6 +16,9 @@ config_get WEIGHTS main weight ""
 config_get GAME_ONLY main game_only ""
 NORMAL=""; for w in $WANS; do case " $GAME_ONLY " in *" $w "*) ;; *) NORMAL="$NORMAL $w" ;; esac; done; NORMAL=${NORMAL# }
 config_get CANDS main cands ""; [ -n "$CANDS" ] || CANDS=$NORMAL
+# the WANs of a list that aren't game-only: a relay carries the main game alone (no voice chat, no more games)
+normal_of() { for w in $*; do case " $GAME_ONLY " in *" $w "*) ;; *) printf '%s ' "$w" ;; esac; done; }
+FIRST_NORMAL=$(normal_of $CANDS $NORMAL); FIRST_NORMAL=${FIRST_NORMAL%% *}
 # 'relay:wan1,wan2': while relay is the game WAN, everyone else also stays off wan1 and wan2 (the relay rides on them)
 config_get DEPENDS main depends ""
 deps_of() { for e in $DEPENDS; do [ "${e%%:*}" = "$1" ] && { echo "${e#*:}" | tr ',' ' '; return; }; done; }
@@ -27,8 +30,33 @@ GP=udp; [ "$ALL_TRAFFIC" = 1 ] && GP=all
 # the game's UDP ports ("port" or "port-port"): only that UDP goes to the game WAN (VPN tunnels, voice chat and the
 # rest stay on every WAN, like the devices' other traffic); mwan3 takes them as a multiport list ("7777,9000:9100")
 config_get GAME_PORTS main game_port "7777"
-GPORTS=$(echo $GAME_PORTS | tr ' -' ',:')
-SIG="$GAME_IPS|$WANS|$WEIGHTS|$GAME_ONLY|$DEPENDS|$ALL_TRAFFIC|$GAME_PORTS"
+# voice chat's UDP ports (Discord: 19294-19344): routed like the game (the game WAN, and the relay's resilience when
+# it is one) but never counted as a game, so a call alone doesn't start game mode
+config_get VOICE_PORTS main voice_port ""
+# ... or on a WAN of their own (voice_wan, e.g. wan1: straight out, not through a relay game WAN; the other normal
+# WANs as fallback), or 'game': the current game's WAN, and for a relay the best WAN it rides on (depends), switched by
+# the daemon (nm_vw_<wan>); empty: with the main game
+config_get VOICE_WAN main voice_wan ""
+case " $NORMAL game " in *" $VOICE_WAN "*) ;; *) VOICE_WAN="" ;; esac
+if [ -n "$VOICE_WAN" ] && [ -n "$VOICE_PORTS" ]; then
+	GPORTS=$(echo $GAME_PORTS | tr ' -' ',:'); VPORTS=$(echo $VOICE_PORTS | tr ' -' ',:')
+else
+	GPORTS=$(echo $GAME_PORTS $VOICE_PORTS | tr ' -' ',:'); VPORTS=""
+fi
+# more games (config game sections, e.g. Minecraft over TCP): their own ports and their own game WAN, picked by the
+# daemon through the switches nm_xw<n>_<wan> (on = that WAN). A TCP connection can't move once it runs, so it takes
+# its game's WAN from the first packet; "n:proto:ports:fallback" per game, in config order (common.sh game_spec)
+XG=""; XN=0
+add_xgame() {
+	local pr pts c
+	config_get pr "$1" proto udp; config_get pts "$1" port ""
+	[ -n "$pts" ] || return 0
+	case "$pr" in udp|tcp) ;; *) return 0 ;; esac
+	config_get c "$1" cands ""; c=$(normal_of $c); [ -n "$c" ] || c=$NORMAL
+	XN=$((XN + 1)); XG="$XG $XN:$pr:$(echo $pts | tr ' ' ','):${c%% *}"  # ranges stay "a-b" here (':' separates)
+}
+config_foreach add_xgame game
+SIG="$GAME_IPS|$WANS|$WEIGHTS|$GAME_ONLY|$DEPENDS|$ALL_TRAFFIC|$GAME_PORTS|$VOICE_PORTS|$VOICE_WAN|$XG"
 # mwan3 hands src_ip to iptables -s, which expands a comma list into one rule per device
 SRC=$(for ip in $GAME_IPS; do printf '%s/32,' "$ip"; done); SRC=${SRC%,}
 
@@ -88,7 +116,7 @@ done
 # rules, first match wins (the nm_g_* / nm_gw_* ipsets are the switches the daemon flips); names <= 15 chars, so
 # the per-WAN ones are prefix + WAN name with short prefixes (nm_qg_<wan>; WAN names up to 7 characters fit
 # every name here, policies included)
-gpc_rules() {  # the gaming devices' game UDP (or with game_all_traffic all their traffic) -> the game WAN
+gpc_rules() {  # the gaming devices' game and voice UDP (or with game_all_traffic all their traffic) -> the game WAN
 	if [ -n "$SRC" ]; then
 		if [ "$GP" = udp ]; then ports="dest_port $GPORTS"; else ports=""; fi
 		for g in $WANS; do rule "nm_gpc_$g" src_ip "$SRC" proto $GP $ports ipset "nm_gw_$g" use_policy "nm_game_$g"; done
@@ -99,6 +127,25 @@ gpc_rules() {  # the gaming devices' game UDP (or with game_all_traffic all thei
 	fi
 	$UCI set "mwan3.nm_gpc_default.netmode_sig=$SIG"
 }
+# voice chat on its own WAN (voice_wan): ahead of everything, game_all_traffic included. 'game': the WAN whose switch
+# nm_vw_<wan> the daemon turns on, else (no daemon) the first candidate
+if [ -n "$VPORTS" ] && [ -n "$SRC" ]; then
+	if [ "$VOICE_WAN" = game ]; then
+		for g in $NORMAL; do rule "nm_v_$g" src_ip "$SRC" proto udp dest_port "$VPORTS" ipset "nm_vw_$g" use_policy "nm_game_$g"; done
+		rule nm_v_def src_ip "$SRC" proto udp dest_port "$VPORTS" use_policy "nm_game_$FIRST_NORMAL"
+	else
+		rule nm_voice src_ip "$SRC" proto udp dest_port "$VPORTS" use_policy "nm_game_$VOICE_WAN"
+	fi
+fi
+# the more games, each to its own game WAN (the switch that is on), else its first candidate; also ahead of everything
+# (xi, not n: rule() uses n)
+if [ -n "$SRC" ]; then
+	for x in $XG; do
+		xi=${x%%:*}; r=${x#*:}; pr=${r%%:*}; r=${r#*:}; pts=$(echo "${r%%:*}" | tr - :); first=${r#*:}
+		for g in $NORMAL; do rule "nm_x${xi}_$g" src_ip "$SRC" proto "$pr" dest_port "$pts" ipset "nm_xw${xi}_$g" use_policy "nm_game_$g"; done
+		rule "nm_x${xi}_def" src_ip "$SRC" proto "$pr" dest_port "$pts" use_policy "nm_game_$first"
+	done
+fi
 [ "$ALL_TRAFFIC" = 1 ] && gpc_rules  # before the QUIC rules: the devices' QUIC goes to the game WAN too
 for g in $WANS; do rule "nm_qg_$g" proto udp dest_port 443 ipset "nm_g_$g" use_policy "nm_oth_$g"; done
 rule nm_quic_all proto udp dest_port 443 use_policy nm_all
@@ -121,7 +168,10 @@ if [ "$1" = dry ]; then
 	exit 0
 fi
 
-for w in $WANS; do ipset -exist create "nm_gw_$w" hash:net; ipset -exist create "nm_g_$w" hash:net; done
+for w in $WANS; do
+	ipset -exist create "nm_gw_$w" hash:net; ipset -exist create "nm_g_$w" hash:net; ipset -exist create "nm_vw_$w" hash:net
+	xi=0; while [ $xi -lt $XN ]; do xi=$((xi + 1)); ipset -exist create "nm_xw${xi}_$w" hash:net; done
+done
 logger -t netmode "mwan3 rules rebuilt (gaming devices ${GAME_IPS:-none}, WANs $WANS)"
 mwan3 restart
 kill -USR1 "$(cat /var/run/netmode/pid 2>/dev/null)" 2>/dev/null

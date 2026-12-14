@@ -4,16 +4,23 @@
 # others. When one path stops getting anything back (typically a stale NAT mapping in a 4G router whose address
 # changed, kept alive by the constant traffic), engarde goes on sending into it and the relay quietly rides on the
 # other paths alone. Every 10 s this reads the engarde flows from conntrack: a path that sends but gets nothing back
-# for 30 s while another path does is dead.
+# for 30 s is dead (every path at once too: after a reboot they can all start on stale mappings).
 #   - no match through the relay (and no gaming device playing): restart engarde (new sockets, so a fresh mapping;
 #     the relay pauses 1-2 s), then say on Telegram whether every path answers again
-#   - a match (or a join) through it: one alert now, the restart once it is over
-#   - a restart that did not help: the next one an hour later
+#   - a match (or a join) through it: one alert now, the restart once it is over (at once when no path answers:
+#     nothing gets through anyway)
+#   - a restart that did not help: the next one an hour later (said on Telegram once; a relay server that stays
+#     down only fills the log)
+#   - a path whose WAN is down (mwan3) is not dead: no restart can help it. Once the WAN is back, it is watched again
+#     from 0, and a path still getting nothing back gets its restart (a stale mapping is what a 4G router coming
+#     back leaves behind), whatever an earlier attempt during the outage said
 # Set up in /etc/config/netmode:  list relay_engarde 'relay:/etc/engarde/client.yml'
-# (the relay's WAN and its engarde client config: dstAddr and interfaceLabels come from there; the restart is
-# /etc/init.d/engarde restart). Telegram: netmode's "alert" notifications.
-#   netmode-relaywatch --dry    print what it would do instead of doing it (FAKE_DEAD=<local address> plays a dead
-#                               path, STEP=<s> looks faster)
+# (the relay's WAN and its engarde client config: dstAddr and interfaceLabels come from there; the restart is that
+# client's own engarde instance, named after its file, so the other relays keep running). One entry per relay: the
+# init script runs one watcher for each (RELAY=<wan>; without it, the first entry). Telegram: netmode's "alert"
+# notifications.
+#   netmode-relaywatch --dry    print what it would do instead of doing it (FAKE_DEAD='<local address> ...' plays
+#                               dead paths, FAKE_DOWN=<local address> a WAN down, STEP=<s> looks faster)
 . /lib/functions.sh
 RUN=/var/run/netmode
 STEP=${STEP:-10}   # seconds between looks
@@ -23,13 +30,18 @@ CALM=600           # at most one restart per 10 min
 BACKOFF=3600       # after a restart that did not help
 DRY=0; [ "$1" = "--dry" ] && DRY=1
 P=$RUN/relaywatch; [ $DRY = 1 ] && P=$RUN/relaywatch-dry
+P=$P${RELAY:+-$RELAY}
 mkdir -p $RUN
 
-first() { [ -n "$ENTRY" ] || ENTRY=$1; }
+pick() {   # this watcher's entry: RELAY's, or the first one
+	[ -n "$ENTRY" ] && return
+	[ -n "$RELAY" ] && [ "${1%%:*}" != "$RELAY" ] && return
+	ENTRY=$1
+}
 load() {
 	ENTRY=""
 	config_load netmode
-	config_list_foreach main relay_engarde first
+	config_list_foreach main relay_engarde pick
 	config_get NOTIFY main notify "mode gw match alert suggest"
 	WAN=${ENTRY%%:*}; CONF=${ENTRY#*:}
 	DST=$(sed -n 's/^[[:space:]]*dstAddr:[[:space:]]*"\{0,1\}\([^" ]*\)"\{0,1\}.*/\1/p' "$CONF" 2>/dev/null | head -n 1)
@@ -39,13 +51,22 @@ load() {
 
 lbl() { local l; l=$(jsonfilter -i $RUN/status.json -e "@.labels[\"$1\"]" 2>/dev/null); echo "${l:-$1}"; }
 
-# a path by its WAN: local address -> device -> engarde's label for it (wan4) -> netmode's display name
-name_of() {
+# a path's WAN: local address -> device -> engarde's label for it (wan4); the device when there is no label
+wan_of() {
 	local dev w
 	dev=$(ip -4 -o addr show 2>/dev/null | awk -v a="$1" '{ split($4, x, "/"); if (x[1] == a) { print $2; exit } }')
 	w=$(awk -v d="$dev" '/^[[:space:]]*interfaceLabels:/ { f = 1; next } f && !/^[[:space:]]/ { f = 0 }
 		f { gsub(/["[:space:]]/, ""); n = index($0, ":"); if (n && substr($0, 1, n - 1) == d) print substr($0, n + 1) }' "$CONF" 2>/dev/null)
-	lbl "${w:-${dev:-$1}}"
+	echo "${w:-${dev:-$1}}"
+}
+name_of() { lbl "$(wan_of "$1")"; }   # ... and its display name in netmode
+
+# the path's WAN is up as mwan3 sees it (unknown counts as up): a restart can't help a WAN that is down
+wan_up() {
+	local s
+	[ -n "$FAKE_DOWN" ] && [ "$1" = "$FAKE_DOWN" ] && return 1   # --dry tests
+	s=$(ubus call mwan3 status '{"section":"interfaces"}' 2>/dev/null | jsonfilter -e "@.interfaces[\"$(wan_of "$1")\"].status" 2>/dev/null)
+	[ -z "$s" ] || [ "$s" = online ]
 }
 names() { for a in $1; do name_of "$a"; done | awk 'NR > 1 { printf ", " } { printf "%s", $0 }'; }
 dur() { [ "$1" -lt 120 ] && echo "$1 s" || echo "$(($1 / 60)) min"; }
@@ -78,9 +99,19 @@ say() {  # $1 for the log, $2 for Telegram
 	case " $NOTIFY " in *" alert "*) /usr/libexec/netmode/notify "$2" >/dev/null 2>&1 & ;; esac
 }
 
+# only this relay's engarde client (procd instance = its file's name, see /etc/init.d/engarde): take the instance away,
+# and `start` brings it back while leaving the other relays' instances as they are; the whole service when that
+# instance isn't known
 restart_engarde() {
-	if [ $DRY = 1 ]; then echo "$(date +%T) (dry run) /etc/init.d/engarde restart"; return; fi
-	/etc/init.d/engarde restart >/dev/null 2>&1
+	local inst; inst=$(basename "$CONF" .yml)
+	if ubus call service list '{"name":"engarde"}' 2>/dev/null | jsonfilter -e "@.engarde.instances[\"$inst\"]" >/dev/null 2>&1; then
+		if [ $DRY = 1 ]; then echo "$(date +%T) (dry run) restart engarde instance $inst"; return; fi
+		ubus call service delete "{\"name\":\"engarde\",\"instance\":\"$inst\"}" >/dev/null 2>&1
+		/etc/init.d/engarde start >/dev/null 2>&1
+	else
+		if [ $DRY = 1 ]; then echo "$(date +%T) (dry run) /etc/init.d/engarde restart"; return; fi
+		/etc/init.d/engarde restart >/dev/null 2>&1
+	fi
 }
 
 load
@@ -96,41 +127,58 @@ while true; do
 	# per path (local address), since the last look: packets sent, packets back (flows new since then wait a look)
 	look > $P.now
 	awk -v fake="$FAKE_DEAD" 'NR == FNR { o[$1] = $3; r[$1] = $4; next }
-		($1 in o) { s[$2] += $3 - o[$1]; b[$2] += ($2 == fake ? 0 : $4 - r[$1]); seen[$2] = 1 }
+		($1 in o) { s[$2] += $3 - o[$1]; b[$2] += (index(" " fake " ", " " $2 " ") ? 0 : $4 - r[$1]); seen[$2] = 1 }
 		END { for (a in seen) print a, s[a], b[a] }' $P.prev $P.now > $P.paths
 	mv $P.now $P.prev
 	answering=$(awk '$3 > 0 { printf "%s ", $1 }' $P.paths)
-	dead=""
+	dead=""; woff=0
 	while read -r a s b; do
-		if [ "$s" -gt 0 ] && [ "$b" -le 0 ] && [ -n "$answering" ]; then
+		# (no path answering counts too: after a reboot every path can start on a stale mapping, and a restart can't
+		# make a relay that gets nothing back any worse)
+		if [ "$s" -gt 0 ] && [ "$b" -le 0 ] && wan_up "$a"; then
 			c=$(( $(cat "$P.dead.$a" 2>/dev/null || echo 0) + 1 ))
 			echo $c > "$P.dead.$a"
 			[ $c -ge $DEAD ] && dead="$dead $a"
 		else
+			# a path whose WAN is down (mwan3) gets nothing back for that reason: it counts again, from 0, once the
+			# WAN is back, and then gets a restart at once (not after the hour a restart that did not help waits)
+			[ "$s" -gt 0 ] && [ "$b" -le 0 ] && woff=1
 			rm -f "$P.dead.$a"
 		fi
 	done < $P.paths
+	[ $woff = 1 ] && { next_ok=0; stuck=0; }
 
 	if [ $restarted -gt 0 ]; then
 		# how the restart went
 		[ $((now - restarted)) -ge $((VERIFY * STEP)) ] || continue
-		if [ -z "$dead" ]; then
+		if [ $woff = 1 ]; then
+			restarted=0   # the WAN went down meanwhile: the next try comes when it is back
+		elif [ -z "$dead" ]; then
+			if [ -n "$others" ]; then ran="so the relay ran on $others alone"; else ran="so the relay was down"; fi
 			say "engarde restarted, every path answers again" \
-				"🔧 $(lbl "$WAN"): $what got nothing back from the relay server for $(dur $((restarted - since))), so the relay ran on $others alone. Restarted engarde$([ $alerted = 1 ] && echo ' after the match') (a 1–2 s pause): every path answers again."
+				"🔧 $(lbl "$WAN"): $what got nothing back from the relay server for $(dur $((restarted - since))), $ran. Restarted engarde$([ $alerted = 1 ] && echo ' after the match') (a 1–2 s pause): every path answers again."
 			next_ok=$((now + CALM)); stuck=0
 		else
-			say "engarde restarted, $(names "$dead") still gets nothing back" \
-				"⚠️ $(lbl "$WAN"): restarted engarde, but $(names "$dead") still gets nothing back from the relay server, so the relay stays on $(names "$answering"). Next try in an hour."
+			if [ -n "$answering" ]; then ran="so the relay stays on $(names "$answering")"; else ran="so the relay stays down (is the relay server up?)"; fi
+			if [ $stuck = 1 ]; then
+				# said already: the hourly retries of a relay server that stays down only go to the log
+				[ $DRY = 1 ] || logger -t netmode "relay $WAN: engarde restarted, $(names "$dead") still gets nothing back"
+			else
+				say "engarde restarted, $(names "$dead") still gets nothing back" \
+					"⚠️ $(lbl "$WAN"): restarted engarde, but $(names "$dead") still gets nothing back from the relay server, $ran. Next try in an hour."
+			fi
 			next_ok=$((restarted + BACKOFF)); stuck=1
 		fi
-		restarted=0; alerted=0
-		[ -z "$dead" ] && since=0
+		[ $restarted -gt 0 ] && { alerted=0; [ -z "$dead" ] && since=0; }
+		restarted=0
 	elif [ -n "$dead" ]; then
 		if [ $since = 0 ]; then
 			since=$((now - DEAD * STEP)); what=$(names "$dead"); others=$(names "$answering")
-			[ $DRY = 1 ] || logger -t netmode "relay $WAN: $what gets nothing back from $HOST:$PORT for $(dur $((DEAD * STEP))), the relay runs on $others alone"
+			if [ -n "$others" ]; then ran="the relay runs on $others alone"; else ran="the relay is down"; fi
+			[ $DRY = 1 ] || logger -t netmode "relay $WAN: $what gets nothing back from $HOST:$PORT for $(dur $((DEAD * STEP))), $ran"
 		fi
-		if busy; then
+		# (with no path answering, a match through the relay gets nothing through anyway: restart at once)
+		if [ -n "$answering" ] && busy; then
 			if [ $alerted = 0 ] && [ $stuck = 0 ]; then
 				say "$what dead during a match, restart after it" \
 					"⚠️ $(lbl "$WAN"): $what gets nothing back from the relay server (for $(dur $((now - since)))), so the relay runs on $others alone — expect lag spikes. engarde restarts once the match is over (a 1–2 s pause)."
@@ -140,7 +188,7 @@ while true; do
 			restart_engarde
 			restarted=$now
 		fi
-	elif [ $since -gt 0 ]; then
+	elif [ $since -gt 0 ] && [ $woff = 0 ]; then
 		# came back by itself
 		[ $alerted = 1 ] || [ $stuck = 1 ] && say "$what answers again" "✅ $(lbl "$WAN"): $what answers again (after $(dur $((now - since))))."
 		since=0; alerted=0; stuck=0

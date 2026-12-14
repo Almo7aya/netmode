@@ -1,6 +1,7 @@
 #!/bin/sh
 # netmode-sampler — one sample per second for the live graphs: a ping through the game WAN to the probe target
-# and each gaming device's game UDP (to the game ports) upload and download. Keeps the last 15 minutes in /var/run/netmode/live:
+# (the active game's, from netmode-daemon's $RUN/game) and each gaming device's game traffic (UDP to the game ports,
+# and the more games' ports) upload and download. Keeps the last 15 minutes in /var/run/netmode/live:
 #   "ts ping_ms|-|n state game_wan ip=up_bytes,... ip=down_bytes,..."   (-: no reply, n: not measured)
 # The ping costs mobile data, so it only runs while a dashboard is open (rpcd touches /var/run/netmode/viewer) or
 # an overlay asks for it (/cgi-bin/netmode-ping touches /var/run/netmode/viewer_ping: the ping only, no relay status);
@@ -19,6 +20,7 @@ load() {
 	config_get GAME_PORTS main game_port "7777"
 	config_get DEFAULT_TARGET main default_target 8.8.8.8
 	config_get_bool LIVE main live_ping 1
+	game_spec
 	RELAY_STATUS=""
 	config_list_foreach main relay_status add_relay_status
 }
@@ -40,17 +42,20 @@ relay_status() {  # $1 game WAN, $2 viewed
 mkdir -p $RUN
 load
 : > $RUN/live.flows
-udp_delta "$GAME_IPS" $RUN/live.flows > /dev/null
+game_delta "$GAME_IPS" $RUN/live.flows > /dev/null
 n=0; lgw=""; dev=""; pp_0=""; pp_1=""; pp_2=""; row_0=""; row_1=""; row_2=""
 
 while true; do
 	now=$(date +%s)
 	n=$((n + 1)); slot=$((n % 3)); [ $((n % 10)) = 0 ] && load
 
-	gw=$(cat $DATA/gw 2>/dev/null)
+	# the active game's WAN and probe target ("id gw target", written by netmode-daemon), else the main game's files
+	gw=""; tgt=""
+	[ -f $RUN/game ] && read -r _ gw tgt < $RUN/game
+	[ -n "$gw" ] || gw=$(cat $DATA/gw 2>/dev/null)
+	[ -n "$tgt" ] && [ "$tgt" != - ] || { tgt=$DEFAULT_TARGET; [ -f $DATA/target ] && read -r tgt _ < $DATA/target; }
 	[ "$gw" = "$lgw" ] || { dev=$(dev_of "$gw"); lgw=$gw; }
 	[ $((n % 30)) = 0 ] && dev=$(dev_of "$gw")  # catch the WAN coming back up
-	tgt=$DEFAULT_TARGET; [ -f $DATA/target ] && read -r tgt _ < $DATA/target
 	state=all; [ -f $RUN/state ] && read -r state _ < $RUN/state
 
 	rm -f "$RUN/live.ping.$slot"
@@ -63,7 +68,7 @@ while true; do
 	else
 		eval "pp_$slot=n"
 	fi
-	set -- $(udp_delta "$GAME_IPS" $RUN/live.flows)
+	set -- $(game_delta "$GAME_IPS" $RUN/live.flows)
 	eval "row_$slot=\"$now ${state:-all} ${gw:--} ${4:--} ${5:--}\""
 	sleep 1
 

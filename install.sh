@@ -48,6 +48,12 @@ uci commit netmode
 	mkdir -p "/$(dirname "${f#./}")"
 	cp "files/${f#./}" "/${f#./}"
 done
+# the netmode overlay for Windows (deploy.ps1 builds it into the package): the dashboard's download button
+if [ -f NetmodeOverlay.exe ]; then
+	mkdir -p /www/netmode
+	cp NetmodeOverlay.exe /www/netmode/NetmodeOverlay.exe
+	chmod 644 /www/netmode/NetmodeOverlay.exe
+fi
 chmod 755 /etc/init.d/netmode /usr/sbin/netmode /usr/sbin/netmode-daemon /usr/sbin/netmode-sampler /usr/sbin/netmode-bot \
 	/usr/libexec/netmode/mwan3-rules /usr/libexec/netmode/notify /usr/libexec/netmode/regions /usr/libexec/rpcd/netmode \
 	/www/cgi-bin/netmode-ping /usr/sbin/netmode-relaywatch /etc/init.d/netmode-relaywatch
@@ -56,7 +62,7 @@ for f in /etc/netmode/ /usr/sbin/netmode /usr/sbin/netmode-daemon /usr/sbin/netm
 	/etc/init.d/netmode /usr/libexec/netmode/ /usr/sbin/netmode-relaywatch /etc/init.d/netmode-relaywatch \
 	/usr/libexec/rpcd/netmode /usr/share/rpcd/acl.d/luci-app-netmode.json /usr/share/luci/menu.d/luci-app-netmode.json \
 	/www/luci-static/resources/netmode/ /www/luci-static/resources/view/netmode/ \
-	/www/luci-static/resources/view/status/include/15_netmode.js /www/cgi-bin/netmode-ping; do
+	/www/luci-static/resources/view/status/include/15_netmode.js /www/cgi-bin/netmode-ping /www/netmode/; do
 	grep -qxF "$f" /etc/sysupgrade.conf || echo "$f" >> /etc/sysupgrade.conf
 done
 

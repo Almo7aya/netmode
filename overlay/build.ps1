@@ -1,5 +1,5 @@
 <#
-Builds the netmode ping overlay (WPF on the .NET Framework 4.8 that is part of Windows 10/11: one .exe, nothing to
+Builds the netmode overlay (WPF on the .NET Framework 4.8 that is part of Windows 10/11: one .exe, nothing to
 install). The C# compiler is the one in the .NET SDK; it compiles against the Framework's own assemblies, so no
 packages are downloaded.
   .\build.ps1        dist\NetmodeOverlay.exe

@@ -21,6 +21,22 @@ namespace NetmodeOverlay
 
 	enum Level { Normal, High, Bad, Unknown }
 
+	/// <summary>The game WAN relay's limit, from its status page (kbit/s).</summary>
+	sealed class RelayInfo
+	{
+		public double? Cap, Capacity, Sending, Queue;
+		public string Mode;   // normal, load (a match loading: flood mode)
+		public bool Busy;
+	}
+
+	/// <summary>A WAN's latest probe round (the round trip to the game region, 20th percentile).</summary>
+	sealed class WanPing
+	{
+		public string Wan, Label;
+		public double? P20;
+		public double Loss;
+	}
+
 	/// <summary>What the overlay shows, worked out from the last two minutes.</summary>
 	sealed class Reading
 	{
@@ -29,6 +45,14 @@ namespace NetmodeOverlay
 		public bool Running;            // netmode runs there
 		public string Wan = "";         // the game WAN's display name
 		public bool GameMode;
+		public bool Locked;             // the game WAN was picked by hand (not auto)
+		public string Region;           // the game server's region (netmode's lookup)
+		public string Game;             // the active game's name when it is one of netmode's more games (else null)
+		public long? MatchStart;        // a match is on since (router time)
+		public long RouterTs;           // the router's time
+		public double? Up, Down;        // the gaming devices' game UDP, B/s (the last 5 s)
+		public RelayInfo Relay;         // when the game WAN is a relay with a status page
+		public List<WanPing> Others = new List<WanPing>();   // the other WANs, best first
 		public double? Now;             // the latest 1 s ping, or the daemon's average (Fallback)
 		public bool Lost;               // the latest 1 s ping got no reply
 		public bool Fallback;           // no 1 s pings (yet): Now is the daemon's average of 5 pings
@@ -47,19 +71,24 @@ namespace NetmodeOverlay
 		readonly List<Sample> samples = new List<Sample>();
 		readonly AutoResetEvent wake = new AutoResetEvent(false);
 		readonly Func<string> configured;   // the router from the settings ("" = the default gateway)
+		readonly Func<bool> wantRelay;       // ask for the relay's limit too (it costs data through the relay)
 		readonly bool demo;
 		string router;
 		DateTime lastAnswer = DateTime.MinValue, lastLookup = DateTime.MinValue;
-		bool running, game;
-		string wan = "";
-		double? avgPing, avgLoss;
+		bool running, game, locked;
+		string wan = "", gw = "", region, gameName;
+		long? matchStart;
+		double? avgPing, avgLoss, up, down;
+		RelayInfo relay;
+		List<WanPing> wans = new List<WanPing>();
 		long lastTs, serverTs;
 		volatile bool active;
 		readonly Random rnd = new Random(7);
 
-		public Feed(Func<string> configured, bool demo)
+		public Feed(Func<string> configured, Func<bool> wantRelay, bool demo)
 		{
 			this.configured = configured;
+			this.wantRelay = wantRelay;
 			this.demo = demo;
 		}
 
@@ -107,7 +136,7 @@ namespace NetmodeOverlay
 			if (string.IsNullOrEmpty(r)) return;
 			try
 			{
-				string url = (r.Contains("://") ? r.TrimEnd('/') : "http://" + r) + "/cgi-bin/netmode-ping?since=" + lastTs;
+				string url = (r.Contains("://") ? r.TrimEnd('/') : "http://" + r) + "/cgi-bin/netmode-ping?since=" + lastTs + (wantRelay() ? "&relay=1" : "");
 				var req = (HttpWebRequest)WebRequest.Create(url);
 				req.Timeout = 2500;
 				req.ReadWriteTimeout = 2500;
@@ -133,14 +162,36 @@ namespace NetmodeOverlay
 				serverTs = now;
 				running = d.TryGetValue("running", out var rn) && rn is bool b && b;
 				if (!running) return;
-				wan = Str(d, "label") ?? Str(d, "gw") ?? "";
+				gw = Str(d, "gw") ?? "";
+				wan = Str(d, "label") ?? gw;
 				game = Str(d, "state") == "game";
+				string gm = Str(d, "gw_mode");
+				locked = gm != null && gm != "auto";
+				matchStart = Long(d, "match");
+				region = d.TryGetValue("region", out var rg) && rg is Dictionary<string, object> rgd ? Str(rgd, "name") ?? Str(rgd, "id") : null;
+				gameName = Str(d, "game");
+				if (string.IsNullOrEmpty(gameName)) gameName = null;
 				avgPing = avgLoss = null;
 				if (d.TryGetValue("avg", out var a) && a is Dictionary<string, object> av)
 				{
 					avgPing = Num(av, "ping");
 					avgLoss = Num(av, "loss");
 				}
+				up = down = null;
+				if (d.TryGetValue("traffic", out var tr) && tr is Dictionary<string, object> trd) { up = Num(trd, "up"); down = Num(trd, "down"); }
+				relay = null;
+				if (d.TryGetValue("relay", out var rl) && rl is Dictionary<string, object> rld && Num(rld, "cap") != null)
+					relay = new RelayInfo { Cap = Num(rld, "cap"), Capacity = Num(rld, "capacity"), Sending = Num(rld, "sending"), Queue = Num(rld, "queue"),
+						Mode = Str(rld, "mode"), Busy = rld.TryGetValue("busy", out var bz) && bz is bool bb && bb };
+				var labels = d.TryGetValue("labels", out var lb) ? lb as Dictionary<string, object> : null;
+				wans = new List<WanPing>();
+				if (d.TryGetValue("probes", out var pr) && pr is object[] prs)
+					foreach (var o in prs.OfType<Dictionary<string, object>>())
+					{
+						string w = Str(o, "wan");
+						if (w == null) continue;
+						wans.Add(new WanPing { Wan = w, Label = labels != null ? Str(labels, w) ?? w : w, P20 = Num(o, "p20"), Loss = Num(o, "loss") ?? 0 });
+					}
 				if (d.TryGetValue("points", out var p) && p is object[] pts)
 					foreach (var o in pts)
 						if (o is object[] x && x.Length >= 2 && x[0] != null)
@@ -163,6 +214,15 @@ namespace NetmodeOverlay
 				if (!rd.Running) return rd;
 				rd.Wan = wan;
 				rd.GameMode = game;
+				rd.Locked = locked;
+				rd.Region = region;
+				rd.Game = gameName;
+				rd.MatchStart = matchStart;
+				rd.RouterTs = serverTs;
+				rd.Up = up;
+				rd.Down = down;
+				rd.Relay = relay;
+				rd.Others = wans.Where(w => w.Wan != gw && w.P20 != null).OrderBy(w => w.P20).ToList();
 				rd.Last60 = samples.Where(s => s.Ts > lastTs - 60).ToList();
 				var measured = rd.Last60.Where(s => s.Measured).ToList();
 				var ok = measured.Where(s => s.Ping != null).Select(s => s.Ping.Value).ToList();
@@ -244,8 +304,15 @@ namespace NetmodeOverlay
 				lastAnswer = DateTime.UtcNow;
 				running = true;
 				wan = "Relay";
+				gw = "relay";
 				game = true;
 				router = "demo";
+				region = "Belgium";
+				matchStart = matchStart ?? now - 400;
+				up = 20000 + rnd.Next(4000);
+				down = 27000 + rnd.Next(6000);
+				relay = new RelayInfo { Cap = 1800, Capacity = 2000, Sending = 230, Mode = "normal" };
+				wans = new List<WanPing> { new WanPing { Wan = "wan4", Label = "WAN 4", P20 = 127 }, new WanPing { Wan = "wan2", Label = "WAN 2", P20 = 132 } };
 			}
 		}
 
@@ -261,6 +328,14 @@ namespace NetmodeOverlay
 		{
 			var r = new Reading { Router = "192.168.1.1", Answering = kind != "noanswer", Running = kind != "noanswer", Wan = "Relay", GameMode = true };
 			if (kind == "noanswer") return r;
+			r.Region = "Belgium";
+			r.RouterTs = 5000;
+			r.MatchStart = kind == "fallback" ? (long?)null : 5000 - 754;
+			r.Up = 21400;
+			r.Down = kind == "high" ? 412000 : 29800;
+			r.Relay = new RelayInfo { Cap = kind == "high" ? 2000 : 1800, Capacity = 2000, Mode = kind == "high" ? "load" : "normal" };
+			r.Locked = kind == "lost";
+			r.Others = new List<WanPing> { new WanPing { Wan = "wan4", Label = "WAN 4", P20 = 127 }, new WanPing { Wan = "wan2", Label = "WAN 2", P20 = 132 } };
 			long t0 = 1000;
 			var rng = new Random(3);
 			for (int i = 0; i < 60; i++)

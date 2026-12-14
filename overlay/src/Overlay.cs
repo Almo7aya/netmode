@@ -23,10 +23,11 @@ namespace NetmodeOverlay
 		static readonly Brush White = Frozen(Colors.White), Amber = Frozen(Color.FromRgb(0xff, 0xc2, 0x4d)),
 			Red = Frozen(Color.FromRgb(0xff, 0x6b, 0x6b)), Grey = Frozen(Color.FromRgb(0xb4, 0xb4, 0xb4)),
 			LineBrush = Frozen(Color.FromArgb(0xdd, 0xff, 0xff, 0xff)), FaintBrush = Frozen(Color.FromArgb(0x66, 0xff, 0xff, 0xff));
-		readonly TextBlock ping, details, hint;
+		readonly TextBlock ping, details, hint, modeLine, trafficLine, relayLine, wansLine;
 		readonly Run value, unit;
 		readonly Canvas graph;
 		readonly ScaleTransform scale = new ScaleTransform(1, 1);
+		Settings set = new Settings();
 
 		public OverlayView()
 		{
@@ -46,20 +47,19 @@ namespace NetmodeOverlay
 				Text = "Drag to move · right-click to lock", Visibility = Visibility.Collapsed };
 			graph = new Canvas { Width = 90, Height = 28, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
 
-			var grid = new Grid();
-			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-			for (int i = 0; i < 3; i++) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-			Grid.SetColumnSpan(hint, 2);
-			Grid.SetRow(ping, 1);
-			Grid.SetRow(graph, 1);
-			Grid.SetColumn(graph, 1);
-			Grid.SetRow(details, 2);
-			Grid.SetColumnSpan(details, 2);
+			TextBlock Line() { var t = new TextBlock { FontFamily = Font, FontSize = 11.5, Foreground = White, Opacity = 0.85 }; Typography.SetNumeralAlignment(t, FontNumeralAlignment.Tabular); return t; }
+			modeLine = Line();
+			trafficLine = Line();
+			relayLine = Line();
+			wansLine = Line();
+			// the hint (moving), the number with the graph next to it, then the lines under them
+			var grid = new StackPanel();
+			var row = new StackPanel { Orientation = Orientation.Horizontal };
+			row.Children.Add(ping);
+			row.Children.Add(graph);
 			grid.Children.Add(hint);
-			grid.Children.Add(ping);
-			grid.Children.Add(graph);
-			grid.Children.Add(details);
+			grid.Children.Add(row);
+			foreach (var t in new[] { details, modeLine, trafficLine, relayLine, wansLine }) grid.Children.Add(t);
 			// readable over any scene, with the box or without it
 			grid.Effect = new DropShadowEffect { ShadowDepth = 0, BlurRadius = 4, Opacity = 0.9, Color = Colors.Black };
 			Child = grid;
@@ -68,6 +68,7 @@ namespace NetmodeOverlay
 		/// <summary>Size, box and parts after the settings; moving: an outline and a box to grab, and the hint.</summary>
 		public void Configure(Settings s, bool moving)
 		{
+			set = s;
 			scale.ScaleX = scale.ScaleY = s.Scale;
 			double alpha = moving ? Math.Max(s.Backdrop, 0.6) : s.Backdrop;
 			Background = new SolidColorBrush(Color.FromArgb((byte)Math.Round(alpha * 255), 0x10, 0x10, 0x12));
@@ -86,7 +87,50 @@ namespace NetmodeOverlay
 			else if (r.Now != null) { value.Text = Math.Round(r.Now.Value).ToString(CultureInfo.InvariantCulture); unit.Text = " ms"; }
 			else { value.Text = "—"; unit.Text = ""; }
 			details.Text = Detail(r);
+			bool on = r.Running;
+			Put(modeLine, set.ModeLine && on, ModeText(r));
+			Put(trafficLine, set.TrafficLine && on && r.Up != null, r.Up != null ? $"game traffic ↑ {Kb(r.Up)}  ↓ {Kb(r.Down)} KB/s" : "");
+			Put(relayLine, set.RelayLine && on && r.Relay != null, RelayText(r.Relay));
+			Put(wansLine, set.WansLine && on && r.Others.Count > 0,
+				"other WANs: " + string.Join(" · ", r.Others.Take(2).Select(w => $"{w.Label} {w.P20:0}" + (w.Loss > 0 ? $" ({w.Loss:0} % loss)" : ""))) + " ms");
 			DrawGraph(r, color);
+		}
+
+		static void Put(TextBlock t, bool show, string text)
+		{
+			t.Visibility = show && !string.IsNullOrEmpty(text) ? Visibility.Visible : Visibility.Collapsed;
+			t.Text = text;
+		}
+
+		static string Kb(double? bytes) => bytes == null ? "—" : (bytes.Value / 1024).ToString(bytes.Value < 10240 ? "0.0" : "0", CultureInfo.InvariantCulture);
+
+		/// <summary>Game mode / all WANs, the match's time, the server's region, a game WAN picked by hand.</summary>
+		static string ModeText(Reading r)
+		{
+			var parts = new List<string>();
+			if (!string.IsNullOrEmpty(r.Game)) parts.Add(r.Game);
+			parts.Add(r.GameMode ? "game mode" : "all WANs");
+			if (r.MatchStart != null && r.RouterTs >= r.MatchStart)
+			{
+				long s = r.RouterTs - r.MatchStart.Value;
+				parts.Add(s >= 3600 ? $"match {s / 3600}:{s / 60 % 60:00}:{s % 60:00}" : $"match {s / 60}:{s % 60:00}");
+			}
+			if (!string.IsNullOrEmpty(r.Region)) parts.Add(r.Region);
+			if (r.Locked) parts.Add("game WAN locked");
+			return string.Join(" · ", parts);
+		}
+
+		/// <summary>The relay's limit toward this router, what it is doing and what it reckons the path carries.</summary>
+		static string RelayText(RelayInfo x)
+		{
+			if (x?.Cap == null) return "";
+			string M(double? k) => (k.Value / 1000).ToString("0.0", CultureInfo.InvariantCulture);
+			var parts = new List<string> { $"relay limit {M(x.Cap)} Mbit/s" };
+			if (x.Mode == "load") parts.Add("match loading");
+			else if (x.Busy) parts.Add("busy");
+			if (x.Capacity != null && x.Mode != null) parts.Add($"path ~{M(x.Capacity)}");
+			if (x.Queue != null) parts.Add($"queue {x.Queue:0} ms");
+			return string.Join(" · ", parts);
 		}
 
 		static string Detail(Reading r)
@@ -171,7 +215,7 @@ namespace NetmodeOverlay
 		public OverlayWindow(Settings s)
 		{
 			set = s;
-			Title = "Netmode ping overlay";
+			Title = "netmode overlay";
 			WindowStyle = WindowStyle.None;
 			AllowsTransparency = true;
 			Background = Brushes.Transparent;

@@ -6,9 +6,16 @@
 #                gw_mode <wan> locks it at once and (move_flows) moves running matches there (the game freezes ~1 s)
 #  * probe target: the game server if it answers ping, else the farthest router in front of it that does;
 #                when it stops answering (match servers come and go) -> that router, then default_target
+#  * more games: config game sections (e.g. Minecraft over TCP to a Realm far from the main game's servers), each
+#                with its own ports, game WAN (auto / locked), probe target and thresholds. The game that plays is the
+#                active one: game mode, the probes, the live ping and the reports follow it; every game's traffic
+#                always goes to its own game WAN (a TCP connection can't move, so it must start there)
 # Switches are ipsets matched by mwan3 rules (filled with 0.0.0.0/1 + 128.0.0.0/1 = "on", empty = "off"):
-#   nm_gw_<wan>  on while <wan> is the game WAN
-#   nm_g_<wan>   on while game mode is active AND <wan> is the game WAN
+#   nm_gw_<wan>     on while <wan> is the main game's WAN
+#   nm_xw<n>_<wan>  on while <wan> is the n-th more game's WAN
+#   nm_g_<wan>      on while game mode is active AND <wan> is the active game's WAN
+#   nm_vw_<wan>     (voice_wan 'game') on while <wan> is voice chat's WAN: the active game's, or for a relay the best
+#                   WAN it rides on (depends)
 # Config: /etc/config/netmode (read every tick)   Data: /etc/netmode/   Runtime: /var/run/netmode/
 # `kill -USR1 $(cat /var/run/netmode/pid)` (netmode CLI, rpcd, LuCI) applies config changes at once.
 . /lib/functions.sh
@@ -24,24 +31,26 @@ load_conf() {
 	config_get MODE main mode auto
 	config_get GAME_IPS main game_ip ""
 	config_get GAME_PORTS main game_port "7777"
-	config_get GW_MODE main gw_mode auto
+	config_get MAIN_NAME main game_name ""
+	config_get M_GW_MODE main gw_mode auto
 	config_get WANS main wans ""; [ -n "$WANS" ] || WANS=$(mwan3_ifaces)
 	config_get GAME_ONLY main game_only ""
+	NORMAL=""; for w in $WANS; do case " $GAME_ONLY " in *" $w "*) ;; *) NORMAL="$NORMAL $w" ;; esac; done; NORMAL=${NORMAL# }
 	# auto candidates default to the normal WANs (a game-only relay is picked by hand unless listed in cands)
-	config_get CANDS main cands ""
-	if [ -z "$CANDS" ]; then
-		for w in $WANS; do case " $GAME_ONLY " in *" $w "*) ;; *) CANDS="$CANDS $w" ;; esac; done
-		CANDS=${CANDS# }
-	fi
+	config_get M_CANDS main cands ""; [ -n "$M_CANDS" ] || M_CANDS=$NORMAL
 	config_get_bool MOVE_FLOWS main move_flows 1
 	config_get_bool ALL_TRAFFIC main game_all_traffic 0
+	# 'relay:wan1,wan4': the WANs a relay rides on; voice chat (voice_wan 'game') takes the best of them, never the relay
+	config_get DEPENDS main depends ""
+	config_get VOICE_WAN main voice_wan ""
+	config_get VOICE_PORTS main voice_port ""
 	# game mode starts at thresh (low: launching the game / the lobby already count, so nothing switches while a
 	# match loads); a match (reports) needs match_thresh, well above lobby and loading traffic
-	config_get THRESH main thresh 8000
-	config_get MATCH_THRESH main match_thresh 50000
+	config_get M_THRESH main thresh 8000
+	config_get M_MATCH_THRESH main match_thresh 50000
 	config_get INTERVAL main interval 10
 	config_get HOLD main hold 100
-	config_get LEARN_MIN main learn_min 100000
+	config_get M_LEARN_MIN main learn_min 100000
 	config_get PROBE_EVERY main probe_every 60
 	config_get MARGIN main margin 15
 	config_get ROUNDS main rounds 3
@@ -63,8 +72,109 @@ load_conf() {
 	: > $RUN/labels.new
 	config_list_foreach main label add_label
 	mv $RUN/labels.new $RUN/labels
+	# more games: $GAMES (ids) and $GAMES_SPEC (common.sh game_spec); their settings in g<field>_<id> (getv)
+	game_spec
+	for g in $GAMES; do
+		config_get v "$g" name "$g"; setv gname "$g" "$(echo "$v" | tr -d '"\\')"
+		config_get v "$g" proto udp; setv gproto "$g" "$v"
+		# a relay (game_only) carries the main game alone: never a more game's WAN, locked or picked
+		config_get v "$g" gw_mode auto; case " $GAME_ONLY " in *" $v "*) v=auto ;; esac; setv gmode "$g" "$v"
+		config_get v "$g" cands ""; v=$(normal_of $v); v=${v% }; setv gcands "$g" "${v:-$NORMAL}"
+		config_get v "$g" thresh "$M_THRESH"; setv gthresh "$g" "$v"
+		config_get v "$g" match_thresh "$v"; setv gmatch "$g" "$v"
+		config_get v "$g" learn_min "$(getv gthresh "$g")"; setv glearn "$g" "$v"
+	done
+	eff_conf
 }
 add_label() { case "$1" in *:?*) echo "${1%%:*} ${1#*:}" | tr -d '"\\' >> $RUN/labels.new ;; esac; }
+# the WANs of a list that aren't game-only (a relay carries the main game alone)
+normal_of() { for w in $*; do case " $GAME_ONLY " in *" $w "*) ;; *) printf '%s ' "$w" ;; esac; done; }
+
+# a game-only WAN (a relay) carries the main game and nothing else: a host route another tunnel pinned to it (netifd
+# routes a VPN's server through whatever interface is up when the VPN starts, a relay too while the normal WANs
+# reload) goes, from the main table and mwan3's copies, and the traffic takes the normal WANs again
+guard_relays() {
+	local w line dst t
+	for w in $GAME_ONLY; do
+		ip -4 route show table all dev "$w" 2>/dev/null |
+			awk '$1 != "default" && $1 !~ /\// && $1 !~ /^(local|broadcast|multicast|unreachable|blackhole|prohibit)$/' |
+		while read -r line; do
+			dst=${line%% *}; t=$(echo "$line" | sed -n 's/.* table \([^ ]*\).*/\1/p')
+			ip -4 route del "$dst" dev "$w" ${t:+table "$t"} 2>/dev/null &&
+				logger -t netmode "removed the route to $dst through $w${t:+ (table $t)}: $w carries only $(gtitle main)"
+		done
+	done
+}
+
+# the active game's settings ($ACTIVE: main or a game section id): GW_MODE CANDS THRESH MATCH_THRESH LEARN_MIN
+eff_conf() {
+	case " $GAMES " in *" $ACTIVE "*) ;; *) ACTIVE=main ;; esac
+	if [ "$ACTIVE" = main ]; then
+		GW_MODE=$M_GW_MODE; CANDS=$M_CANDS; THRESH=$M_THRESH; MATCH_THRESH=$M_MATCH_THRESH; LEARN_MIN=$M_LEARN_MIN
+	else
+		GW_MODE=$(getv gmode "$ACTIVE"); CANDS=$(getv gcands "$ACTIVE"); THRESH=$(getv gthresh "$ACTIVE")
+		MATCH_THRESH=$(getv gmatch "$ACTIVE"); LEARN_MIN=$(getv glearn "$ACTIVE")
+	fi
+}
+mode_of()   { if [ "$1" = main ]; then echo "$M_GW_MODE"; else getv gmode "$1"; fi; }
+cands_of()  { if [ "$1" = main ]; then echo "$M_CANDS"; else getv gcands "$1"; fi; }
+thresh_of() { if [ "$1" = main ]; then echo "$M_THRESH"; else getv gthresh "$1"; fi; }
+# a game's name for the messages (the main game: game_name, else "the game")
+gtitle()    { if [ "$1" = main ]; then echo "${MAIN_NAME:-the game}"; else getv gname "$1"; fi; }
+# " for <name>" after "Game mode on" / "Game WAN" for a more game, nothing for the main game
+gfor()      { [ "$ACTIVE" = main ] || echo " for $(getv gname "$ACTIVE")"; }
+# the active game's data file $1 (gw, target, region): the main game's are $DATA/<name>, the others' <name>.<id>
+gf()        { if [ "$ACTIVE" = main ]; then echo "$DATA/$1"; else echo "$DATA/$1.$ACTIVE"; fi; }
+
+# every game's WAN (gw_<id>): a locked gw_mode applies at once; an auto game keeps its pick, a new one starts on its
+# saved pick or its first candidate (the active game's changes go through switch())
+sync_gws() {
+	ch=0
+	for g in main $GAMES; do
+		cur=$(getv gw "$g")
+		[ "$g" = "$ACTIVE" ] && [ -n "$cur" ] && continue
+		m=$(mode_of "$g"); w=""
+		case " $WANS " in *" $m "*) w=$m ;; esac
+		if [ -z "$w" ]; then
+			[ -n "$cur" ] && case " $WANS " in *" $cur "*) continue ;; esac
+			f=$DATA/gw; [ "$g" = main ] || f=$DATA/gw.$g
+			w=$(cat "$f" 2>/dev/null); case " $WANS " in *" $w "*) ;; *) c=$(cands_of "$g"); w=${c%% *} ;; esac
+		fi
+		[ "$w" = "$cur" ] && continue
+		setv gw "$g" "$w"; ch=1
+		[ -n "$cur" ] && logger -t netmode "game WAN of $(gtitle "$g") $cur -> $w (locked)"
+	done
+	[ $ch = 1 ] && [ "${started:-0}" = 1 ] && apply_sets
+	return 0
+}
+
+# the active game's probe target and cloud region, from its files
+load_game_state() {
+	TARGET=""; TARGET_SRC=""; SERVER=""; EDGE=""
+	[ -f "$(gf target)" ] && read -r TARGET TARGET_SRC SERVER EDGE < "$(gf target)"
+	[ -n "$TARGET" ] || { TARGET=$DEFAULT_TARGET; TARGET_SRC=default; }
+	SERVER=${SERVER:--}; EDGE=${EDGE:--}
+	RPROV=""; RID=""; RNAME=""; REP=""; r_looked=""
+	[ -f "$(gf region)" ] && { read -r RPROV RID RNAME REP < "$(gf region)"; r_looked=$SERVER; }
+	return 0
+}
+
+# $1 plays now: its game WAN, probe target and region become the current ones (probed at once); game mode, if on,
+# moves to its WAN. $2 = back: a more game's session is over, the main game is the current one again (no message)
+set_active() {
+	[ "$1" = "$ACTIVE" ] && return
+	old=$ACTIVE; ACTIVE=$1; echo "$ACTIVE" > $DATA/active
+	eff_conf; sync_gws; GW=$(getv gw "$ACTIVE")
+	load_game_state; better=0; mbetter=0; last_probe=0; dead=0; warned=""; l_asked=""; pick_fresh=0
+	apply_sets
+	if [ "$2" = back ]; then
+		logger -t netmode "$(gtitle "$old") not playing: back to $(gtitle "$ACTIVE"), game WAN $GW, probe target $TARGET ($TARGET_SRC)"
+		return 0
+	fi
+	logger -t netmode "now playing $(gtitle "$ACTIVE") (was $(gtitle "$old")): game WAN $GW, probe target $TARGET ($TARGET_SRC)"
+	[ "$EFF" = game ] && notify mode "🎮 Now playing $(gtitle "$ACTIVE"): game mode moves to its game WAN $(lbl "$GW")."
+	return 0
+}
 
 # the display name of WAN $1 (its label, else the interface name)
 lbl() { awk -v w="$1" '$1 == w { sub(/^[^ ]+ +/, ""); l = $0 } END { print (l == "" ? w : l) }' $RUN/labels 2>/dev/null || echo "$1"; }
@@ -112,10 +222,17 @@ source_of() {
 set_on()  { ipset -exist create "$1" hash:net; ipset -exist add "$1" 0.0.0.0/1; ipset -exist add "$1" 128.0.0.0/1; }
 set_off() { ipset -exist create "$1" hash:net; ipset flush "$1"; }
 
-apply_sets() {  # uses $EFF and $GW
+apply_sets() {  # uses $EFF, $GW (the active game's WAN) and every game's WAN
+	setv gw "$ACTIVE" "$GW"
+	mg=$(getv gw main)
 	for w in $WANS; do
-		if [ "$w" = "$GW" ]; then set_on "nm_gw_$w"; else set_off "nm_gw_$w"; fi
+		if [ "$w" = "$mg" ]; then set_on "nm_gw_$w"; else set_off "nm_gw_$w"; fi
 		if [ "$w" = "$GW" ] && [ "$EFF" = game ]; then set_on "nm_g_$w"; else set_off "nm_g_$w"; fi
+		n=0
+		for g in $GAMES; do
+			n=$((n + 1))
+			if [ "$w" = "$(getv gw "$g")" ]; then set_on "nm_xw${n}_$w"; else set_off "nm_xw${n}_$w"; fi
+		done
 	done
 }
 
@@ -130,11 +247,66 @@ load_names() {
 	} > $RUN/names.tmp && mv $RUN/names.tmp $RUN/names
 }
 
-# move the gaming devices' running game flows to the current game WAN: their conntrack entries go, the next
-# packet is routed again (new WAN, new public IP) and the game reconnects
+# voice chat (voice_wan 'game'): it follows the active game's WAN; when that is a relay, the best of the WANs the relay
+# rides on (avg ping + 2 x loss % in the latest probe round), switching only when another is margin ms better for
+# rounds rounds (or the current one doesn't answer). $VW: the WAN whose nm_vw_ switch is on, $VDEP: the relay pick
+deps_of() { for e in $DEPENDS; do [ "${e%%:*}" = "$1" ] && { echo "${e#*:}" | tr ',' ' '; return; }; done; }
+voice_best() {  # $1 = candidate WANs, $2 = the current pick: "best best_score current_score" (- / -1: none)
+	awk -v c=" $1 " -v cur="$2" 'index(c, " " $1 " ") && $3 < 100 && $4 != "-" {
+			s = int($4 + $3 * 2); if (b == "" || s < bs) { b = $1; bs = s }; if ($1 == cur) cs = s }
+		END { print (b == "" ? "-" : b), (b == "" ? 0 : bs), (cs == "" ? -1 : cs) }' $RUN/probe 2>/dev/null
+}
+voice_round() {  # after a probe round
+	[ "$VOICE_WAN" = game ] || return 0
+	local deps; deps=$(deps_of "$GW"); [ -n "$deps" ] || return 0
+	set -- $(voice_best "$deps" "$VDEP"); [ "${1:--}" = - ] && return 0
+	case " $deps " in *" $VDEP "*) ;; *) VDEP=$1; vbetter=0; return 0 ;; esac
+	if [ "$3" = -1 ]; then VDEP=$1; vbetter=0                     # the current one doesn't answer
+	elif [ "$1" != "$VDEP" ] && [ $(($3 - $2)) -ge "$MARGIN" ]; then
+		vbetter=$((vbetter + 1)); [ "$vbetter" -ge "$ROUNDS" ] && { VDEP=$1; vbetter=0; }
+	else vbetter=0; fi
+	return 0
+}
+voice_sync() {  # every loop: the switch follows the active game's WAN
+	local want="" deps w
+	if [ "$VOICE_WAN" = game ]; then
+		want=$GW; deps=$(deps_of "$GW")
+		if [ -n "$deps" ]; then
+			case " $deps " in *" $VDEP "*) ;; *) set -- $(voice_best "$deps" ""); [ "${1:--}" = - ] && VDEP=${deps%% *} || VDEP=$1; vbetter=0 ;; esac
+			want=$VDEP
+		fi
+	fi
+	# never a relay itself (one without depends): the first normal candidate instead
+	[ -n "$want" ] && case " $GAME_ONLY " in *" $want "*) want=$(normal_of $M_CANDS $NORMAL); want=${want%% *} ;; esac
+	[ "$want" = "$VW" ] && return 0
+	for w in $WANS; do if [ "$w" = "$want" ]; then set_on "nm_vw_$w"; else set_off "nm_vw_$w"; fi; done
+	# the running call moves too (it reconnects in a few seconds); from none too: it sat on the old voice_wan or the
+	# game's rule (a restart keeps $VW, so it doesn't move the call for nothing)
+	[ -n "$want" ] && move_voice
+	[ -n "$want" ] && logger -t netmode "voice chat WAN ${VW:-none} -> $want ($(gtitle "$ACTIVE") on $GW$([ "$want" != "$GW" ] && echo ", a relay: the best WAN it rides on"))"
+	VW=$want; echo "$VW" > $RUN/voice
+}
+# the gaming devices' voice chat flows (UDP to the voice ports): their conntrack entries go, the next packet takes the
+# new WAN
+move_voice() {
+	conntrack -L -p udp 2>/dev/null | awk -v ips=" $GAME_IPS " -v pr="$VOICE_PORTS" '
+		BEGIN { n = split(pr, r, " ") }
+		{ s = ""; d = ""; sp = ""; dp = ""
+		  for (i = 1; i <= NF; i++) {
+			if ($i ~ /^src=/ && s == "") s = substr($i, 5); else if ($i ~ /^dst=/ && d == "") d = substr($i, 5)
+			else if ($i ~ /^sport=/ && sp == "") sp = substr($i, 7); else if ($i ~ /^dport=/ && dp == "") dp = substr($i, 7) }
+		  if (!index(ips, " " s " ")) next
+		  for (j = 1; j <= n; j++) { split(r[j], a, "-"); lo = a[1] + 0; hi = (a[2] == "" ? lo : a[2] + 0)
+			if (dp + 0 >= lo && dp + 0 <= hi) { print s, d, sp, dp; break } } }' |
+	while read -r s d sp dp; do conntrack -D -p udp -s "$s" -d "$d" --sport "$sp" --dport "$dp" >/dev/null 2>&1; done
+}
+
+# move the gaming devices' running main-game flows (UDP) to its current game WAN: their conntrack entries go, the
+# next packet is routed again (new WAN, new public IP) and the game reconnects. Never a more game's flows: a TCP
+# connection would just break
 move_flows() {
 	n=0
-	for f in $(awk '{ print $4 "," $2 }' $RUN/flows.prev 2>/dev/null | sort -u); do
+	for f in $(awk '$7 == "main" || $7 == "" { print $4 "," $2 }' $RUN/flows.prev 2>/dev/null | sort -u); do
 		conntrack -D -p udp -s "${f%,*}" -d "${f#*,}" >/dev/null 2>&1 && n=$((n + 1))
 	done
 	echo $n
@@ -186,7 +358,8 @@ rprobe() {
 		printf "%d %d %d\n", v[k], (6 - n) * 100 / 6, s / n }'
 }
 
-# the cloud region of the game server: "provider region name endpoint" in $DATA/region (none: ping is used)
+# the cloud region of the game server: "provider region name endpoint" in $DATA/region (a more game's:
+# region.<id>; none: ping is used)
 set_region() {  # $1 = output of `regions lookup`
 	set -- $1
 	n_rid=-; { [ "$1" = gcp ] || [ "$1" = aws ]; } && n_rid=$2
@@ -194,10 +367,10 @@ set_region() {  # $1 = output of `regions lookup`
 	[ "$n_rid" = "${RID:--}" ] || { better=0; mbetter=0; last_probe=0; }
 	if [ "$n_rid" != - ]; then
 		[ "$2" = "$RID" ] || logger -t netmode "game server region: $1 $2 ($3)"
-		RPROV=$1; RID=$2; RNAME=$3; REP=$4; echo "$RPROV $RID $RNAME $REP" > $DATA/region
+		RPROV=$1; RID=$2; RNAME=$3; REP=$4; echo "$RPROV $RID $RNAME $REP" > "$(gf region)"
 	else
 		[ -n "$RID" ] && logger -t netmode "game server outside Google Cloud / AWS: WANs compared by ping again"
-		RPROV=""; RID=""; RNAME=""; REP=""; rm -f $DATA/region
+		RPROV=""; RID=""; RNAME=""; REP=""; rm -f "$(gf region)"
 	fi
 }
 
@@ -211,7 +384,8 @@ regions_fresh() {
 	return 0
 }
 
-# background job: find a probe target for game server $1 through device $2 -> $RUN/learn "server target source edge"
+# background job: find a probe target for game server $1 through device $2 for game $3 ->
+# $RUN/learn "server target source edge game"
 learn() {
 	srv=$1; d=$2; tgt=-; src=-; edge=-
 	answers "$d" "$srv" && { tgt=$srv; src=server; }
@@ -224,10 +398,10 @@ learn() {
 	[ "$tgt" = - ] && [ "$edge" != - ] && { tgt=$edge; src=edge; }
 	reg=$(/usr/libexec/netmode/regions lookup "$srv" 2>/dev/null)
 	echo "${reg:--}" > $RUN/learn.region
-	echo "$srv $tgt $src $edge" > $RUN/learn.tmp && mv $RUN/learn.tmp $RUN/learn
+	echo "$srv $tgt $src $edge $3" > $RUN/learn.tmp && mv $RUN/learn.tmp $RUN/learn
 }
 
-save_target() { echo "$TARGET $TARGET_SRC $SERVER $EDGE" > $DATA/target; }
+save_target() { echo "$TARGET $TARGET_SRC $SERVER $EDGE" > "$(gf target)"; }
 
 # the probe target stopped answering through the game WAN: fall back to the edge router, then default_target
 fallback_target() {
@@ -273,12 +447,16 @@ probe_round() {
 		PROBE_KIND=icmp; probe_all icmp
 	fi
 	: > $RUN/probe.new; best=""; bests=99999; cur_s=99999; gw_s=99999; alive=0; ph="$now"
+	# a TCP game suffers from every spike (a late segment holds up everything behind it): its WANs are compared by
+	# the average round trip; the others by the 20th percentile (the WAN's floor, what a UDP game mostly feels)
+	tcpg=0; [ "$(getv gproto "$ACTIVE")" = tcp ] && tcpg=1
 	for w in $WANS; do
 		set -- $(cat "$RUN/p.$w" 2>/dev/null); rm -f "$RUN/p.$w"
 		[ $# -ge 3 ] || set -- 9999 100 -
 		echo "$w $1 $2 $3" >> $RUN/probe.new
 		if [ "$2" -lt 100 ]; then alive=1; ph="$ph $w=$1"; else ph="$ph $w=-"; fi
-		score=$(( $1 + $2 * 2 ))
+		rt=$1; [ $tcpg = 1 ] && [ "$3" != - ] && rt=$3
+		score=$(( rt + $2 * 2 ))
 		[ "$w" = "$GW" ] && gw_s=$score
 		case " $CANDS " in *" $w "*) ;; *) continue ;; esac
 		[ "$score" -lt "$bests" ] && { bests=$score; best=$w; }
@@ -289,6 +467,14 @@ probe_round() {
 	tail -n $PHIST $RUN/probehist > $RUN/probehist.tmp && mv $RUN/probehist.tmp $RUN/probehist
 	load_names
 	[ $alive = 1 ] || return  # nothing answers: a dead target (handled by fallback_target) or every WAN is down
+	# a more game's pick: each time it gets a new server (learned while it plays; a Realm moves to another server
+	# when it restarts), the best candidate at once, even while it plays: only new connections take it, the running
+	# one stays where it started
+	if [ "$ACTIVE" != main ] && [ "$pick_fresh" = 1 ] && [ "$GW_MODE" = auto ] && [ -n "$best" ]; then
+		pick_fresh=0; better=0; mbetter=0
+		[ "$best" = "$GW" ] || { newgw=$best; how="auto, new server"; }
+		return
+	fi
 	if [ "$GW_MODE" = auto ] && [ -n "$best" ] && [ "$best" != "$GW" ] && [ $((cur_s - bests)) -ge "$MARGIN" ]; then
 		better=$((better + 1))
 	else
@@ -298,7 +484,9 @@ probe_round() {
 		newgw=$best; better=0; how=auto
 	fi
 
-	if [ "$playing" = 1 ] && [ -n "$best" ] && [ "$best" != "$GW" ] && [ $((gw_s - bests)) -ge "$MARGIN" ]; then
+	# (not for a TCP game: its running connection can't move, so a switch would only move game mode away from it)
+	if [ "$playing" = 1 ] && [ "$(getv gproto "$ACTIVE")" != tcp ] && [ -n "$best" ] && [ "$best" != "$GW" ] &&
+			[ $((gw_s - bests)) -ge "$MARGIN" ]; then
 		mbetter=$((mbetter + 1))
 	else
 		mbetter=0
@@ -313,19 +501,19 @@ probe_round() {
 	fi
 }
 
-switch() {  # apply $want and $newgw
+switch() {  # apply $want and $newgw (the active game's WAN)
 	[ "$want" = "$EFF" ] && [ "$newgw" = "$GW" ] && return
 	oldeff=$EFF; oldgw=$GW; EFF=$want; GW=$newgw; apply_sets
 	# a change made in Telegram is confirmed by the bot itself: no second message
 	source_of; by=""
 	case "$src" in LuCI) by=" (from LuCI)" ;; Telegram) by=tg ;; *) by=" (set on the router)" ;; esac
 	if [ "$EFF" != "$oldeff" ]; then
-		logger -t netmode "mode $oldeff -> $EFF (gaming devices UDP $UDP B/${INTERVAL}s${src:+, from $src})"
+		logger -t netmode "mode $oldeff -> $EFF (gaming devices' game traffic $UDP B/${INTERVAL}s$(gfor)${src:+, from $src})"
 		if [ "$by" = tg ]; then
 			:
 		elif [ "$EFF" = game ]; then
 			who=$(names_of $BUSY)
-			notify mode "🎮 Game mode on$([ "$MODE" = game ] && echo "$by")${who:+ — $who playing}
+			notify mode "🎮 Game mode on$(gfor)$([ "$MODE" = game ] && echo "$by")${who:+ — $who playing}
 Game WAN: $(lbl "$GW")$(ping_of "$GW"). Everyone else is on the other WANs."
 		else
 			why=""; [ "$MODE" = all ] && why=$by
@@ -334,18 +522,20 @@ Game WAN: $(lbl "$GW")$(ping_of "$GW"). Everyone else is on the other WANs."
 		fi
 	fi
 	if [ "$GW" != "$oldgw" ]; then
-		echo "$GW" > $DATA/gw; better=0; mbetter=0; n=0
-		[ "$MOVE_FLOWS" = 1 ] && n=$(move_flows)
-		# with all their traffic on the game WAN, the devices' other connections (the game's backend, ...) follow too,
-		# but only when no match runs: one public IP again before the next match is joined
-		[ "$ALL_TRAFFIC" = 1 ] && move_rest=1
-		logger -t netmode "game WAN $oldgw -> $GW ($how${src:+, from $src}; moved $n game flows)"
+		echo "$GW" > "$(gf gw)"; better=0; mbetter=0; n=0
+		if [ "$ACTIVE" = main ]; then
+			[ "$MOVE_FLOWS" = 1 ] && n=$(move_flows)
+			# with all their traffic on the game WAN, the devices' other connections (the game's backend, ...) follow
+			# too, but only when no match runs: one public IP again before the next match is joined
+			[ "$ALL_TRAFFIC" = 1 ] && move_rest=1
+		fi
+		logger -t netmode "game WAN$(gfor) $oldgw -> $GW ($how${src:+, from $src}; moved $n game flows)"
 		case "$how" in
 			auto*) why="$how: $(lbl "$GW")$(ping_of "$GW") beat $(lbl "$oldgw")$(ping_of "$oldgw")" ;;
 			*) why=${by# (}; why=${why%)} ;;
 		esac
-		[ "$by" = tg ] && [ "$how" != auto ] && [ "$how" != "auto during the match" ] ||
-			notify gw "🔀 Game WAN $(lbl "$oldgw") → $(lbl "$GW") ($why)$([ "$n" -gt 0 ] && echo " — the running match was moved")"
+		[ "$by" = tg ] && [ "${how%%,*}" != auto ] && [ "$how" != "auto during the match" ] ||
+			notify gw "🔀 Game WAN$(gfor) $(lbl "$oldgw") → $(lbl "$GW") ($why)$([ "$n" -gt 0 ] && echo " — the running match was moved")"
 	fi
 }
 
@@ -371,7 +561,9 @@ download_of() {  # $1 = device ip, $2 = start, $3 = last busy tick
 match_end() {  # $1 = device ip, $2 = start, $3 = last busy tick
 	k=$(key_of "$1"); f=$RUN/match.$k; summary=""
 	dl=$(download_of "$1" "$2" "$3"); [ -n "$dl" ] || dl="0 0 0 0"
+	gn=""; [ "$ACTIVE" = main ] || gn=$(getv gname "$ACTIVE")
 	[ -s "$f" ] && summary=$(awk -v start="$2" -v last="$3" -v min="$MIN_MATCH" -v iv="$INTERVAL" -v ip="$1" -v nm="$(name_of "$1")" \
+			-v game="$ACTIVE" -v gname="$gn" \
 			-v srv="$SERVER" -v tgt="$TARGET" -v tsrc="$TARGET_SRC" -v out=$DATA/matches.jsonl -v lf=$RUN/labels \
 			-v reg="${RID:--}" -v rname="$(echo "${RNAME:--}" | tr '_' ' ')" -v prov="${RPROV:--}" -v dl="$dl" -v lim="$LOAD_KBPS" '
 		BEGIN { while ((getline l < lf) > 0) { w = l; sub(/ .*/, "", w); sub(/^[^ ]+ +/, "", l); lab[w] = l } }
@@ -389,8 +581,8 @@ match_end() {  # $1 = device ip, $2 = start, $3 = last busy tick
 			dur = last - start
 			if (n == 0 || dur < min) exit
 			if (k) { avg = s / k; for (i = 1; i <= k; i++) if (hi[i] >= avg + 50) sp++ }
-			j = sprintf("{\"start\":%d,\"end\":%d,\"dur\":%d,\"device\":\"%s\",\"name\":\"%s\",\"gw\":\"%s\",\"switches\":%d,\"server\":\"%s\",\"region\":\"%s\",\"region_name\":\"%s\",\"target\":\"%s\",\"target_src\":\"%s\",\"mb\":%.1f,",
-				start, last, dur, ip, nm, gws, sw, srv, reg, rname, tgt, tsrc, bytes / 1048576)
+			j = sprintf("{\"start\":%d,\"end\":%d,\"dur\":%d,\"device\":\"%s\",\"name\":\"%s\",\"game\":\"%s\",\"game_name\":\"%s\",\"gw\":\"%s\",\"switches\":%d,\"server\":\"%s\",\"region\":\"%s\",\"region_name\":\"%s\",\"target\":\"%s\",\"target_src\":\"%s\",\"mb\":%.1f,",
+				start, last, dur, ip, nm, game, gname, gws, sw, srv, reg, rname, tgt, tsrc, bytes / 1048576)
 			if (k) j = j sprintf("\"ping\":%.1f,\"min\":%.1f,\"max\":%.1f,\"jitter\":%.1f,", avg, mn, mx, js / k)
 			else j = j "\"ping\":null,\"min\":null,\"max\":null,\"jitter\":null,"
 			split(dl, D, " ")
@@ -402,7 +594,8 @@ match_end() {  # $1 = device ip, $2 = start, $3 = last busy tick
 			ng = split(gws, gw, ">"); g = ""
 			for (i = 1; i <= ng; i++) g = g (i > 1 ? " → " : "") ((gw[i] in lab) ? lab[gw[i]] : gw[i])
 			pn = (prov == "gcp") ? "Google " : (prov == "aws") ? "AWS " : ""
-			printf "🏁 Match over — %s: %s on %s%s\n", (nm != "-" ? nm : ip), (dur < 90 ? dur " s" : int(dur / 60 + 0.5) " min"), g,
+			printf "🏁 %s over — %s: %s on %s%s\n", (gname != "" ? gname " session" : "Match"), (nm != "-" ? nm : ip),
+				(dur < 90 ? dur " s" : int(dur / 60 + 0.5) " min"), g,
 				(reg != "-" ? ", server in " pn rname : "")
 			if (k) printf "Ping %.0f ms avg (%.0f–%.0f), jitter %.1f ms, loss %.1f %%, %d spike%s\n", avg, mn, mx, js / k, ls / n, sp, (sp == 1 ? "" : "s")
 			else print "No ping replies during the match"
@@ -448,8 +641,15 @@ write_status() {
 	mj=null; [ -n "$M_FIRST" ] && mj="{\"start\":$M_FIRST,\"last\":$M_LAST}"
 	rj=null; [ -n "$RPROV" ] && rj="{\"provider\":\"$RPROV\",\"id\":\"$RID\",\"name\":\"$(echo "$RNAME" | tr '_' ' ')\"}"
 	lj=$(awk '{ w = $1; sub(/^[^ ]+ +/, ""); printf "%s\"%s\":\"%s\"", (NR > 1 ? "," : ""), w, $0 }' $RUN/labels 2>/dev/null)
-	printf '{"ts":%s,"mode":"%s","state":"%s","playing":%s,"gw_mode":"%s","gw":"%s","game_ip":"%s","game_ips":[%s],"devices":[%s],"wans":[%s],"labels":{%s},"cands":[%s],"move_flows":%s,"interval":%s,"thresh":%s,"match_thresh":%s,"hold":%s,"udp":%s,"last_busy":%s,"ping":%s,"target":"%s","target_src":"%s","server":"%s","edge":"%s","default_target":"%s","region":%s,"probe_kind":"%s","probe_ts":%s,"probe":[%s],"match":%s}\n' \
-		"$now" "$MODE" "$EFF" "$([ "$playing" = 1 ] && echo true || echo false)" "$GW_MODE" "$GW" "${GAME_IPS%% *}" \
+	# every game: id, name, proto, game WAN and its mode (the active one is "game")
+	gj=$(for g in main $GAMES; do
+			if [ "$g" = main ]; then echo "main udp $(getv gw main) $M_GW_MODE $MAIN_NAME"
+			else echo "$g $(getv gproto "$g") $(getv gw "$g") $(getv gmode "$g") $(getv gname "$g")"; fi
+		done | awk '{ n = $0; for (i = 1; i <= 4; i++) sub(/^[^ ]* ?/, "", n)
+			printf "%s{\"id\":\"%s\",\"name\":\"%s\",\"proto\":\"%s\",\"gw\":\"%s\",\"gw_mode\":\"%s\"}", (NR > 1 ? "," : ""), $1, n, $2, $3, $4 }')
+	echo "$ACTIVE $GW $TARGET" > $RUN/game
+	printf '{"ts":%s,"mode":"%s","state":"%s","playing":%s,"game":"%s","game_name":"%s","last_played":"%s","voice":"%s","games":[%s],"gw_mode":"%s","gw":"%s","game_ip":"%s","game_ips":[%s],"devices":[%s],"wans":[%s],"labels":{%s},"cands":[%s],"move_flows":%s,"interval":%s,"thresh":%s,"match_thresh":%s,"hold":%s,"udp":%s,"last_busy":%s,"ping":%s,"target":"%s","target_src":"%s","server":"%s","edge":"%s","default_target":"%s","region":%s,"probe_kind":"%s","probe_ts":%s,"probe":[%s],"match":%s}\n' \
+		"$now" "$MODE" "$EFF" "$([ "$playing" = 1 ] && echo true || echo false)" "$ACTIVE" "$([ "$ACTIVE" = main ] && echo "$MAIN_NAME" || getv gname "$ACTIVE")" "$LASTG" "$VW" "$gj" "$GW_MODE" "$GW" "${GAME_IPS%% *}" \
 		"$(jlist $GAME_IPS)" "$dev_j" "$(jlist $WANS)" "$lj" "$(jlist $CANDS)" "$([ "$MOVE_FLOWS" = 1 ] && echo true || echo false)" \
 		"$INTERVAL" "$THRESH" "$MATCH_THRESH" "$HOLD" "$UDP" "$last_game" "$pj" \
 		"$TARGET" "$TARGET_SRC" "$SERVER" "$EDGE" "$DEFAULT_TARGET" "$rj" "$PROBE_KIND" "$last_probe" "$probe_j" "$mj" > $RUN/status.json.tmp
@@ -465,15 +665,15 @@ write_status() {
 }
 
 mkdir -p $RUN $DATA
+# the current game (main, or a more game while its session runs) stays over a restart; LASTG: the one that played last
+ACTIVE=$(cat $DATA/active 2>/dev/null); ACTIVE=${ACTIVE:-main}
+LASTG=$(cat $DATA/last 2>/dev/null); LASTG=${LASTG:-$ACTIVE}
 load_conf
 echo $$ > $RUN/pid
 now=$(date +%s)
-GW=$(cat $DATA/gw 2>/dev/null); case " $WANS " in *" $GW "*) ;; *) GW=${CANDS%% *} ;; esac
-[ -f $DATA/target ] && read -r TARGET TARGET_SRC SERVER EDGE < $DATA/target
-[ -n "$TARGET" ] || { TARGET=$DEFAULT_TARGET; TARGET_SRC=default; }
-SERVER=${SERVER:--}; EDGE=${EDGE:--}
-RPROV=""; RID=""; RNAME=""; REP=""; r_looked=""; RU=""; PROBE_KIND=icmp
-[ -f $DATA/region ] && { read -r RPROV RID RNAME REP < $DATA/region; r_looked=$SERVER; }
+sync_gws; GW=$(getv gw "$ACTIVE")
+load_game_state
+RU=""; PROBE_KIND=icmp
 # carry the state over a restart (e.g. an update in the middle of a match)
 EFF=all; last_game=0
 if [ -f $RUN/state ] && [ $((now - $(date -r $RUN/state +%s))) -lt "$HOLD" ]; then
@@ -491,13 +691,17 @@ fi
 case "$last_game" in ''|*[!0-9]*) last_game=0 ;; esac
 [ "$EFF" = game ] || EFF=all
 case "$MODE" in game) EFF=game ;; all) EFF=all ;; esac
-apply_sets
+apply_sets; started=1
 load_names
-logger -t netmode "start: mode $MODE ($EFF), game WAN $GW, devices $GAME_IPS, probe target $TARGET ($TARGET_SRC)"
-BUSY=""; MBUSY=""; lag=0; last_alert=0; mbetter=0; last_suggest=0; src=""; move_rest=0
-notify start "▶️ netmode started on $(uci -q get system.@system[0].hostname): mode $MODE, game WAN $(lbl "$GW")."
+logger -t netmode "start: mode $MODE ($EFF), game $(gtitle "$ACTIVE"), game WAN $GW, devices $GAME_IPS, probe target $TARGET ($TARGET_SRC)${GAMES:+, more games: $GAMES}"
+BUSY=""; MBUSY=""; lag=0; last_alert=0; mbetter=0; last_suggest=0; src=""; move_rest=0; pick_fresh=0
+# voice chat's WAN over a restart (so the running call isn't moved for nothing)
+VW=$(cat $RUN/voice 2>/dev/null); VDEP=""; vbetter=0; case " $(deps_of "$GW") " in *" $VW "*) VDEP=$VW ;; esac
+[ "$VOICE_WAN" = game ] && for w in $WANS; do if [ "$w" = "$VW" ]; then set_on "nm_vw_$w"; else set_off "nm_vw_$w"; fi; done
+voice_sync
+notify start "▶️ netmode started on $(uci -q get system.@system[0].hostname): mode $MODE, game WAN$(gfor) $(lbl "$GW")."
 
-: > $RUN/flows.prev; udp_delta "$GAME_IPS" $RUN/flows.prev > /dev/null
+: > $RUN/flows.prev; game_delta "$GAME_IPS" $RUN/flows.prev > /dev/null
 last_tick=$now; last_probe=0; better=0; dead=0; warned=""; LP=""; how=""; l_asked=""
 UDP=0; DEV_UDP=""; DEV_DOWN=""; P_AVG=-; P_MIN=-; P_MAX=-; P_JIT=-; P_LOSS=""; playing=0; M_FIRST=""; M_LAST=0
 [ $((now - last_game)) -lt "$HOLD" ] && playing=1
@@ -509,24 +713,46 @@ while true; do
 	sl=$((INTERVAL - ($(date +%s) - now))); [ "$sl" -lt 1 ] && sl=1
 	sleep "$sl" & SP=$!
 	wait $SP; kill $SP 2>/dev/null
-	load_conf
+	pa=$ACTIVE; load_conf
+	[ "$ACTIVE" = "$pa" ] || { ACTIVE=$pa; set_active main; }  # the active game's section was removed
+	sync_gws
 	now=$(date +%s)
 	tick=0; [ $((now - last_tick)) -ge $((INTERVAL - 1)) ] && tick=1
 
 	if [ $tick = 1 ]; then
-		set -- $(udp_delta "$GAME_IPS" $RUN/flows.prev)
+		set -- $(game_delta "$GAME_IPS" $RUN/flows.prev)
 		el=$((now - last_tick)); [ "$el" -lt 1 ] && el=1
-		UDP=$(($1 * INTERVAL / el)); top_b=$(($2 * INTERVAL / el)); top_dst=$3; last_tick=$now
-		# per device, normalised to one interval: "ip=bytes,..." (upload; download only for the graphs); a device is
-		# busy at >= thresh
-		DEV_UDP=$(per_interval "$4"); DEV_DOWN=$(per_interval "$5")
+		UDP=$(($1 * INTERVAL / el)); last_tick=$now
+		# per device, normalised to one interval: "ip=bytes,..." (upload; download only for the graphs)
+		DEV_UDP=$(per_interval "$4"); DEV_DOWN=$(per_interval "$5"); GB=$6; GT=$7
+		# the game that plays: a game is busy at its own thresh; when the active game isn't busy, a busy one takes
+		# over (the main game first)
+		nb=""
+		for kv in $(echo "$GB" | tr ',' ' '); do
+			g=${kv%%=*}; case " main $GAMES " in *" $g "*) ;; *) continue ;; esac
+			[ $((${kv#*=} * INTERVAL / el)) -ge "$(thresh_of "$g")" ] && nb="$nb $g"
+		done
+		case " $nb " in
+			*" $ACTIVE "*) ;;
+			*" main "*) set_active main ;;
+			*) for g in $nb; do set_active "$g"; break; done ;;
+		esac
+		# the active game's busiest flow (learning its server)
+		top_b=0; top_dst=-
+		for kv in $(echo "$GT" | tr ',' ' '); do
+			[ "${kv%%=*}" = "$ACTIVE" ] && { v=${kv#*=}; top_dst=${v%/*}; top_b=$((${v##*/} * INTERVAL / el)); }
+		done
+		# a device is busy at >= the active game's thresh
 		BUSY=""; MBUSY=""
 		for kv in $(echo "$DEV_UDP" | tr ',' ' '); do
 			[ "${kv#*=}" -ge "$THRESH" ] && { BUSY="$BUSY ${kv%%=*}"; setv lb "$(key_of "${kv%%=*}")" "$now"; last_game=$now; }
 			[ "${kv#*=}" -ge "$MATCH_THRESH" ] && MBUSY="$MBUSY ${kv%%=*}"
 		done
+		guard_relays
 	fi
 	playing=0; [ $((now - last_game)) -lt "$HOLD" ] && playing=1
+	# the game that played last (the dashboard's "last played")
+	[ $playing = 1 ] && [ "$LASTG" != "$ACTIVE" ] && { LASTG=$ACTIVE; echo "$LASTG" > $DATA/last; }
 
 	# mode and a locked game WAN apply at once; auto picks the game WAN between matches
 	case "$MODE" in game) want=game ;; all) want=all ;; *) [ $playing = 1 ] && want=game || want=all ;; esac
@@ -537,10 +763,14 @@ while true; do
 		read -r rq < $RUN/gw_request; rm -f $RUN/gw_request
 		case " $WANS " in *" $rq "*)
 			newgw=$rq; how=request
-			if [ "$GW_MODE" != auto ]; then uci set netmode.main.gw_mode="$rq"; uci commit netmode; GW_MODE=$rq; fi ;;
+			if [ "$GW_MODE" != auto ]; then
+				sec=main; [ "$ACTIVE" = main ] || sec=$ACTIVE
+				uci set netmode.$sec.gw_mode="$rq"; uci commit netmode; GW_MODE=$rq
+				if [ "$ACTIVE" = main ]; then M_GW_MODE=$rq; else setv gmode "$ACTIVE" "$rq"; fi
+			fi ;;
 		esac
 	fi
-	switch
+	switch; voice_sync
 
 	if [ $tick = 1 ]; then
 		# full rate only while it is useful: someone plays (or a match runs, or game mode is on) or a dashboard is open
@@ -548,7 +778,7 @@ while true; do
 		active=0; { [ $playing = 1 ] || [ "$EFF" = game ] || [ -n "$M_FIRST" ] || [ $viewed = 1 ]; } && active=1
 		pe=$PROBE_EVERY; [ $active = 0 ] && pe=$IDLE_PROBE
 		if [ $((now - last_probe)) -ge "$pe" ]; then
-			probe_round; switch
+			probe_round; voice_round; switch; voice_sync
 		fi
 
 		# live ping of the game WAN (graphs, match reports, lag alerts, dead-target detection)
@@ -566,27 +796,34 @@ while true; do
 
 		# learn a probe target from a new game server (the busiest flow while playing), in the background
 		if [ -f $RUN/learn ]; then
-			read -r l_srv l_tgt l_src l_edge < $RUN/learn; rm -f $RUN/learn
-			if [ -f $RUN/learn.region ]; then
-				set_region "$(cat $RUN/learn.region)"; r_looked=$l_srv; rm -f $RUN/learn.region
-			fi
-			if [ "$l_tgt" != - ]; then
-				TARGET=$l_tgt; TARGET_SRC=$l_src; SERVER=$l_srv; EDGE=$l_edge; save_target; dead=0
-				logger -t netmode "game server $l_srv -> probe target $TARGET ($TARGET_SRC; edge $EDGE)"
+			read -r l_srv l_tgt l_src l_edge l_game < $RUN/learn; rm -f $RUN/learn
+			if [ "${l_game:-main}" != "$ACTIVE" ]; then
+				# learned for a game that isn't the active one any more: dropped (it learns again when it plays)
+				rm -f $RUN/learn.region
 			else
-				SERVER=$l_srv; save_target
-				logger -t netmode "game server $l_srv: neither it nor the routers in front of it answer ping; keeping $TARGET"
+				if [ -f $RUN/learn.region ]; then
+					set_region "$(cat $RUN/learn.region)"; r_looked=$l_srv; rm -f $RUN/learn.region
+				fi
+				if [ "$l_tgt" != - ]; then
+					TARGET=$l_tgt; TARGET_SRC=$l_src; SERVER=$l_srv; EDGE=$l_edge; save_target; dead=0
+					logger -t netmode "game server$(gfor) $l_srv -> probe target $TARGET ($TARGET_SRC; edge $EDGE)"
+					# a more game's new probe target: measure the WANs to it now and pick its game WAN by it
+					[ "$ACTIVE" = main ] || { last_probe=0; pick_fresh=1; }
+				else
+					SERVER=$l_srv; save_target
+					logger -t netmode "game server$(gfor) $l_srv: neither it nor the routers in front of it answer ping; keeping $TARGET"
+				fi
 			fi
 		fi
-		if [ $playing = 1 ] && [ "$top_b" -ge "$LEARN_MIN" ] && [ "$top_dst" != "$SERVER" ] && [ "$top_dst" != "$l_asked" ] &&
-				! { [ -n "$LP" ] && kill -0 "$LP" 2>/dev/null; }; then
+		if [ $playing = 1 ] && [ "$top_dst" != - ] && [ "$top_b" -ge "$LEARN_MIN" ] && [ "$top_dst" != "$SERVER" ] &&
+				[ "$top_dst" != "$l_asked" ] && ! { [ -n "$LP" ] && kill -0 "$LP" 2>/dev/null; }; then
 			# the new server and its region right away (a fraction of a second; probe rounds must not look up the
 			# previous server meanwhile); the ping target follows when the traceroute is done
 			l_asked=$top_dst; SERVER=$top_dst; r_looked=$top_dst; save_target
 			if [ "$REGION_PROBE" = 1 ] && regions_fresh; then
 				set_region "$(/usr/libexec/netmode/regions lookup "$top_dst" 2>/dev/null)"
 			fi
-			learn "$top_dst" "$(dev_of "$GW")" & LP=$!
+			learn "$top_dst" "$(dev_of "$GW")" "$ACTIVE" & LP=$!
 		fi
 
 		# match reports, per device: a match runs from its first busy tick to its last one and ends after
@@ -609,7 +846,12 @@ while true; do
 			fi
 		done
 
-		if [ "$move_rest" = 1 ] && [ -z "$M_FIRST" ]; then
+		# a more game is the current one only while it plays: once its session is over (hold s without its traffic),
+		# the main game's WAN, probe target and live ping are back, ready for its next match
+		[ "$ACTIVE" != main ] && [ $playing = 0 ] && [ -z "$M_FIRST" ] && set_active main back
+
+		# (not while a more game plays: that would break its connections too)
+		if [ "$move_rest" = 1 ] && [ -z "$M_FIRST" ] && [ "$ACTIVE" = main ]; then
 			move_rest=0
 			for ip in $GAME_IPS; do conntrack -D -s "$ip" >/dev/null 2>&1; done
 			logger -t netmode "the gaming devices' other connections moved to the game WAN $GW"

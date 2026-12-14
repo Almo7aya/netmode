@@ -14,7 +14,14 @@ $ErrorActionPreference = "Stop"
 $ssh = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=5")
 
 $pkg = Join-Path ([IO.Path]::GetTempPath()) "netmode-deploy.tar.gz"
-tar -czf $pkg -C $PSScriptRoot files install.sh uninstall.sh
+# the netmode overlay for Windows, when this PC can build it (the .NET SDK): the router serves it to the dashboard's
+# download button
+$overlay = @()
+try {
+	& (Join-Path $PSScriptRoot "overlay\build.ps1") | Out-Host
+	if (Test-Path (Join-Path $PSScriptRoot "overlay\dist\NetmodeOverlay.exe")) { $overlay = @("-C", (Join-Path $PSScriptRoot "overlay\dist"), "NetmodeOverlay.exe") }
+} catch { Write-Warning "netmode overlay not built ($($_.Exception.Message)): the dashboard won't offer it" }
+tar -czf $pkg -C $PSScriptRoot files install.sh uninstall.sh @overlay
 if ($LASTEXITCODE) { throw "tar failed" }
 
 $dir = "/tmp/netmode-src-" + (Get-Date -Format "yyyyMMddHHmmss")

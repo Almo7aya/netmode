@@ -1,13 +1,18 @@
 #!/bin/sh
-# netmode-ping: the game WAN ping for an overlay on a LAN PC (netmode overlay/): read-only and without a login, so
-# it says no more than the ping, the game WAN and the mode. The firewall keeps it off the WANs (uhttpd on the LAN).
-#   GET /cgi-bin/netmode-ping?since=<ts>
-#   {"ts":<now>,"running":true,"state":"game|all","gw":"relay","label":"Relay","match":<start>|null,
-#    "avg":{"ping":..,"jitter":..,"loss":..}|null,   the daemon's latest 5 pings (every 10 s while someone plays)
-#    "points":[[ts,ping|null|false],...]}             the sampler's 1 s pings after <since>, 2 min at most
-#                                                     (null: no reply, false: not measured)
-# Asking keeps the 1 s ping going for 10 s (like an open dashboard, without its relay status fetches), so the
-# ping costs data only while an overlay shows it.
+# netmode-ping: netmode's live state for the netmode overlay on a LAN PC (overlay/): read-only and without a login,
+# so it says no more than the ping, the mode, the game WAN and the WANs' round trips. The firewall keeps it off the
+# WANs (uhttpd on the LAN).
+#   GET /cgi-bin/netmode-ping?since=<ts>[&relay=1]
+#   {"ts":<now>,"running":true,"mode":"auto|game|all","state":"game|all","gw":"relay","gw_mode":"auto|<wan>",
+#    "label":"Relay","match":<start>|null,"region":{"provider","id","name"}|null,
+#    "avg":{"ping":..,"jitter":..,"loss":..}|null,       the daemon's latest 5 pings (every 10 s while someone plays)
+#    "labels":{wan:name},"probes":[{"wan","p20","loss","avg"}]|null,   every WAN's latest probe round
+#    "traffic":{"up":B/s,"down":B/s}|null,                the gaming devices' game UDP, the last 5 s
+#    "relay":<the game WAN relay's status page>|null,     with relay=1, when it has one (relay_status)
+#    "points":[[ts,ping|null|false],...]}                 the sampler's 1 s pings after <since>, 2 min at most
+#                                                         (null: no reply, false: not measured)
+# Asking keeps the 1 s ping going for 10 s (like an open dashboard). The relay's status page is the sampler's copy
+# while a dashboard is open, else fetched here at most every 10 s through the relay (~233 bytes), in the background.
 RUN=/var/run/netmode
 S=$RUN/status.json
 now=$(date +%s)
@@ -17,18 +22,50 @@ if ! [ -s $S ] || ! [ -f $RUN/pid ] || [ $((now - $(date -r $S +%s))) -ge 120 ];
 	exit 0
 fi
 touch $RUN/viewer_ping
+q="&$QUERY_STRING&"
 
 since=$(echo "$QUERY_STRING" | sed -n 's/^\(.*&\)\{0,1\}since=\([0-9]\{1,10\}\).*$/\2/p')
 [ -n "$since" ] && [ "$since" -ge $((now - 120)) ] || since=$((now - 120))
 
-gw=""; state=""; mstart=""; pavg=""; ploss=""; pjit=""
-eval "$(jsonfilter -i $S -e 'gw=@.gw' -e 'state=@.state' -e 'mstart=@.match.start' \
-	-e 'pavg=@.ping.avg' -e 'ploss=@.ping.loss' -e 'pjit=@.ping.jitter' 2>/dev/null)"
-label=""; [ -n "$gw" ] && label=$(jsonfilter -i $S -e "@.labels[\"$gw\"]" 2>/dev/null | sed 's/\\/\\\\/g; s/"/\\"/g')
+# a value from the status as JSON (null when it is missing)
+j() { v=$(jsonfilter -i $S -e "$1" 2>/dev/null); echo "${v:-null}"; }
+gw=""; state=""; mode=""; gwm=""; mstart=""; pavg=""; ploss=""; pjit=""; game=""
+eval "$(jsonfilter -i $S -e 'gw=@.gw' -e 'state=@.state' -e 'mode=@.mode' -e 'gwm=@.gw_mode' -e 'mstart=@.match.start' \
+	-e 'pavg=@.ping.avg' -e 'ploss=@.ping.loss' -e 'pjit=@.ping.jitter' -e 'game=@.game' 2>/dev/null)"
+esc() { sed 's/\\/\\\\/g; s/"/\\"/g'; }
+label=""; [ -n "$gw" ] && label=$(jsonfilter -i $S -e "@.labels[\"$gw\"]" 2>/dev/null | esc)
+# the active game's name when it is one of the more games (empty: the main game)
+gname=""; [ -n "$game" ] && [ "$game" != main ] && gname=$(jsonfilter -i $S -e '@.game_name' 2>/dev/null | esc)
 avg=null; [ -n "$pavg" ] && avg="{\"ping\":$pavg,\"jitter\":${pjit:-null},\"loss\":${ploss:-null}}"
 
-printf '{"ts":%s,"running":true,"state":"%s","gw":"%s","label":"%s","match":%s,"avg":%s,"points":[' \
-	"$now" "$state" "$gw" "${label:-$gw}" "${mstart:-null}" "$avg"
+# the gaming devices' game traffic, the last 5 s ("ip=bytes,..." per second, upload then download)
+traffic=$(tail -n 5 $RUN/live 2>/dev/null | awk 'NF >= 6 { n++
+	m = split($5, a, ","); for (i = 1; i <= m; i++) { split(a[i], kv, "="); u += kv[2] }
+	m = split($6, b, ","); for (i = 1; i <= m; i++) { split(b[i], kv, "="); d += kv[2] } }
+	END { if (n) printf "{\"up\":%d,\"down\":%d}", u / n, d / n; else printf "null" }')
+
+relay=null
+case "$q" in *"&relay=1&"*)
+	url=""
+	for x in $(uci -q get netmode.main.relay_status); do [ "${x%%:*}" = "$gw" ] && url=${x#*:}; done
+	if [ -n "$url" ]; then
+		RS=$RUN/relay_status; RO=$RUN/relay_status.overlay
+		if [ -s $RS ] && [ $((now - $(date -r $RS +%s))) -lt 10 ]; then
+			relay=$(jsonfilter -i $RS -e '@.status' 2>/dev/null)
+		else
+			[ -s $RO ] && [ $((now - $(date -r $RO +%s))) -lt 30 ] && relay=$(cat $RO)
+			if ! [ -f $RO.ask ] || [ $((now - $(date -r $RO.ask +%s))) -ge 10 ]; then
+				touch $RO.ask
+				( s=$(curl -s -m 3 "$url" 2>/dev/null); case "$s" in "{"*) echo "$s" > $RO.tmp && mv $RO.tmp $RO ;; esac ) </dev/null >/dev/null 2>&1 &
+			fi
+		fi
+		relay=${relay:-null}
+	fi ;;
+esac
+
+printf '{"ts":%s,"running":true,"mode":"%s","state":"%s","game":"%s","gw":"%s","gw_mode":"%s","label":"%s","match":%s,"region":%s,"avg":%s,' \
+	"$now" "$mode" "$state" "$gname" "$gw" "$gwm" "${label:-$gw}" "${mstart:-null}" "$(j '@.region')" "$avg"
+printf '"labels":%s,"probes":%s,"traffic":%s,"relay":%s,"points":[' "$(j '@.labels')" "$(j '@.probe')" "${traffic:-null}" "$relay"
 [ -s $RUN/live ] && tail -n 130 $RUN/live | awk -v s="$since" '
 	$1 > s && NF >= 4 { printf "%s[%s,%s]", (c++ ? "," : ""), $1, ($2 == "-" ? "null" : ($2 == "n" ? "false" : $2)) }'
 echo ']}'
