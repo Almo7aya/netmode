@@ -349,7 +349,7 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
 
 ## Current state (2026-12-14)
 
-- **Repo:** `main` = `origin/main` = `93a4305` (2026-11-06). The working tree has 23 modified files (+1039 / −220), all uncommitted:
+- **Repo:** committed and pushed on 2026-12-14 in `a0d380c`, which caught the repo up with what the router had run since November:
   - `voice_port` and `voice_wan game`: Discord is routed with the game and follows it;
   - more games: `config game` sections, TCP, their own game WAN, the active game, and the return to the main game after a session; also the port-range fix;
   - `guard_relays` and the game-only rules;
@@ -357,7 +357,9 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
   - the overlay served by the router, and more overlay lines;
   - the CLI's per-game status;
   - the README for all of it.
-- **The router runs exactly the working tree.**
+
+  A follow-up commit replaced the router's real LAN address in the deploy scripts' example comments with a placeholder.
+- **The router runs exactly what's committed.**
   - This was checked by checksum on 2026-12-14 for every file under `files/`. The two relaywatch files differ only by a trailing newline.
   - `/etc/config/netmode` is the site's own config.
   - The router's overlay download is one build older than `overlay\dist`. It lacks the 2026-11-13 change that also matches the game's process name with a suffix.
@@ -403,9 +405,8 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
 
 ### Open items
 
-1. **Ask the owner which game WAN they want now:** keep `wan1` locked, go back to `relay4`, or use `auto`.
-2. **Commit and push the working tree** when the owner asks, after the scan in rule 8.
-   - `deploy.ps1` and `deploy.sh` in `HEAD` already carry the router's real LAN address in their example comments. Offer to swap it for a placeholder in that commit.
+1. **The game WAN stays locked to `wan1`.** The owner decided this on 2026-12-14. Don't move it unless they ask. If the relays get faster again, mention it.
+2. **Keep the repo in step with the router.** Commit and push after each deploy, after the scan in rule 8.
 3. **Refresh the router's overlay download:** with the next `deploy.ps1` (the overlay closed), or by copying the exe.
 4. **`relay2`:** follow the provider ticket (in the owner's browser), or ask whether to retire `relay2` now that `relay4` is faster.
    - Its VPS also runs the dashboard and other tunnels, so retiring the relay doesn't mean removing the server.

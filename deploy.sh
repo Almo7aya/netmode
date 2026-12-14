@@ -2,7 +2,7 @@
 # Copy netmode to an OpenWrt router and install (or upgrade) it. Needs ssh key access as root.
 #   ./deploy.sh root@192.168.1.1          install / upgrade
 #   DRYRUN=1 ./deploy.sh root@192.168.1.1 only print the mwan3 rules it would build
-#   NETMODE_ROUTER=root@10.0.1.1 ./deploy.sh
+#   NETMODE_ROUTER=root@10.0.0.1 ./deploy.sh
 set -e
 ROUTER=${1:-${NETMODE_ROUTER:-root@192.168.1.1}}
 cd "$(dirname "$0")"

@@ -4,7 +4,7 @@
 .EXAMPLE
   ./deploy.ps1 -Router root@192.168.1.1          # install / upgrade
   ./deploy.ps1 -Router root@192.168.1.1 -DryRun  # only print the mwan3 rules it would build
-  $env:NETMODE_ROUTER = "root@10.0.1.1"; ./deploy.ps1
+  $env:NETMODE_ROUTER = "root@10.0.0.1"; ./deploy.ps1
 #>
 param(
 	[string]$Router = $(if ($env:NETMODE_ROUTER) { $env:NETMODE_ROUTER } else { "root@192.168.1.1" }),
