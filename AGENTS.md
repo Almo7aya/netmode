@@ -417,7 +417,13 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
    - A path that answers, but slowly (the congested link above), is *not* caught: relaywatch only looks for replies.
 4. **`wwan`** didn't answer probes on 2026-12-14. This hasn't been looked into, because a WAN check needs the owner's OK.
 5. **THE FINALS' AWS servers:** their port isn't known. The game's own UDP to an AWS region on a high port rides the normal WANs, on purpose.
-6. **The game server doesn't answer ping through every path.** On 2026-12-16, with the probes routed correctly, Embark's server answered through `wan1`–`wan3` but not through `wan4` or either relay. Yet mwan3 had all three up and the relay paths were passing traffic. So in matches those columns show no reply. The reason wasn't tested further, since a WAN check needs the owner's OK.
+6. **Embark's servers don't answer every ping.** Checked on 2026-12-16:
+   - **Since about 22:00 local on 2026-12-15, they ignore pings from the internet at large.** Public probes (Globalping) in four European cities got nothing, and neither did either relay server.
+   - **It isn't the route.** Google's edge answers on every path. The traces from `wan3` and `wan4` are identical up to the ISP's border.
+   - At 21:48 the server then in use (`.134`) still answered `wan4` and both relays.
+   - They still answer the home lines `wan1`–`wan3`, but not `wan4`, although `wan3` and `wan4` share a /21. Most likely Embark only answers source IPs it knows from players' traffic.
+   - So in matches `wan4` and the relays show no reply, and comparing them needs another target. Not fixable on our side.
+   - It's unknown whether `wan4` would carry the game. Two game-port flows from a LAN device left on `wan4` unanswered that night. Test before locking the game WAN to `wan4`.
 
 ### Open items
 
