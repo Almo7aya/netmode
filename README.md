@@ -41,7 +41,8 @@ traffic, which Tailscale's routing rule otherwise keeps on the first WAN, follow
   **round trip to that region** through each of them (HTTPS requests to Google's per-region test endpoint, or TCP
   handshakes with the AWS region) — a fair comparison for every WAN, a relay abroad included. For servers
   elsewhere it falls back to ping (the server, or the last router in front of it that answers, or
-  `default_target`). Score = 20th-percentile round trip + 2 × loss %.
+  `default_target`). Score = 20th-percentile round trip + 2 × loss %. That target is learned through the game WAN,
+  and again whenever the game WAN changes: through a relay the path and its routers are different.
 - **Switching** — `auto` switches only between matches, after another candidate has been ≥ 15 ms better for 3
   rounds in a row. You can **pick a WAN yourself** at any time: it applies at once and moves running matches
   there (their conntrack entries are dropped and the game reconnects through the new WAN — expect a freeze of
@@ -328,8 +329,9 @@ the more games, `active` for the current game, `last` for the one that played la
   re-creates its routing tables, which can drop running TCP game connections — change them between sessions.
 - When two games play at the same time, the one that was playing first stays the active one (game mode protects
   its WAN); the other still uses its own game WAN.
-- The live graph's 1 s ping still targets a router near home: through a relay abroad it overstates the ping (the
-  WAN round trips to the game region are the fair comparison).
+- When the game server doesn't answer ping, the live ping goes to the last router in front of it that does, so it
+  reads low. On a path where only the ISP's own routers answer, it only measures to the ISP's border. The WAN
+  round trips to the game region are the fair comparison.
 - IPv4 only.
 
 ## License

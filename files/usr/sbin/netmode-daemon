@@ -4,7 +4,8 @@
 #  * all mode  : everyone uses all WANs (the gaming devices' UDP stays on the game WAN, ready for the next match)
 #  * game WAN  : gw_mode auto picks the best of cands between matches (20th-percentile ping to the probe target);
 #                gw_mode <wan> locks it at once and (move_flows) moves running matches there (the game freezes ~1 s)
-#  * probe target: the game server if it answers ping, else the farthest router in front of it that does;
+#  * probe target: the game server if it answers ping, else the farthest router in front of it that does, both
+#                through the game WAN (learned again when the game WAN changes: another path, other routers);
 #                when it stops answering (match servers come and go) -> that router, then default_target
 #  * more games: config game sections (e.g. Minecraft over TCP to a Realm far from the main game's servers), each
 #                with its own ports, game WAN (auto / locked), probe target and thresholds. The game that plays is the
@@ -202,10 +203,10 @@ sync_gws() {
 
 # the active game's probe target and cloud region, from its files
 load_game_state() {
-	TARGET=""; TARGET_SRC=""; SERVER=""; EDGE=""
-	[ -f "$(gf target)" ] && read -r TARGET TARGET_SRC SERVER EDGE < "$(gf target)"
+	TARGET=""; TARGET_SRC=""; SERVER=""; EDGE=""; TGW=""
+	[ -f "$(gf target)" ] && read -r TARGET TARGET_SRC SERVER EDGE TGW < "$(gf target)"
 	[ -n "$TARGET" ] || { TARGET=$DEFAULT_TARGET; TARGET_SRC=default; }
-	SERVER=${SERVER:--}; EDGE=${EDGE:--}
+	SERVER=${SERVER:--}; EDGE=${EDGE:--}; TGW=${TGW:--}
 	RPROV=""; RID=""; RNAME=""; REP=""; r_looked=""
 	[ -f "$(gf region)" ] && { read -r RPROV RID RNAME REP < "$(gf region)"; r_looked=$SERVER; }
 	return 0
@@ -478,8 +479,8 @@ regions_fresh() {
 	return 0
 }
 
-# background job: find a probe target for game server $1 through device $2 for game $3 ->
-# $RUN/learn "server target source edge game"
+# background job: find a probe target for game server $1 through device $2 (game WAN $4) for game $3 ->
+# $RUN/learn "server target source edge game gw"
 learn() {
 	srv=$1; d=$2; tgt=-; src=-; edge=-
 	answers "$d" "$srv" && { tgt=$srv; src=server; }
@@ -492,19 +493,22 @@ learn() {
 	[ "$tgt" = - ] && [ "$edge" != - ] && { tgt=$edge; src=edge; }
 	reg=$(/usr/libexec/netmode/regions lookup "$srv" 2>/dev/null)
 	echo "${reg:--}" > $RUN/learn.region
-	echo "$srv $tgt $src $edge $3" > $RUN/learn.tmp && mv $RUN/learn.tmp $RUN/learn
+	echo "$srv $tgt $src $edge $3 $4" > $RUN/learn.tmp && mv $RUN/learn.tmp $RUN/learn
 }
 
-save_target() { echo "$TARGET $TARGET_SRC $SERVER $EDGE" > "$(gf target)"; }
+# $TGW: the game WAN the target and the edge router were learned through
+save_target() { echo "$TARGET $TARGET_SRC $SERVER $EDGE $TGW" > "$(gf target)"; }
 
-# the probe target stopped answering through the game WAN: fall back to the edge router, then default_target
+# the probe target stopped answering through the game WAN: fall back to the edge router, then default_target. An edge
+# router learned through another WAN is skipped: through this one it is on another path (for a relay, a router at
+# home seen from Europe)
 fallback_target() {
-	d=$(dev_of "$GW")
-	for t in $EDGE $DEFAULT_TARGET; do
+	d=$(dev_of "$GW"); e=$EDGE; [ "$TGW" = "$GW" ] || e=-
+	for t in $e $DEFAULT_TARGET; do
 		{ [ "$t" = - ] || [ "$t" = "$TARGET" ]; } && continue
 		if answers "$d" "$t"; then
 			logger -t netmode "probe target $TARGET ($TARGET_SRC) stopped answering -> $t"
-			[ "$t" = "$EDGE" ] && TARGET_SRC=edge || TARGET_SRC=default
+			[ "$t" = "$e" ] && TARGET_SRC=edge || TARGET_SRC=default
 			TARGET=$t; save_target; return
 		fi
 	done
@@ -892,7 +896,7 @@ while true; do
 
 		# learn a probe target from a new game server (the busiest flow while playing), in the background
 		if [ -f $RUN/learn ]; then
-			read -r l_srv l_tgt l_src l_edge l_game < $RUN/learn; rm -f $RUN/learn
+			read -r l_srv l_tgt l_src l_edge l_game l_gw < $RUN/learn; rm -f $RUN/learn
 			if [ "${l_game:-main}" != "$ACTIVE" ]; then
 				# learned for a game that isn't the active one any more: dropped (it learns again when it plays)
 				rm -f $RUN/learn.region
@@ -900,26 +904,36 @@ while true; do
 				if [ -f $RUN/learn.region ]; then
 					set_region "$(cat $RUN/learn.region)"; r_looked=$l_srv; rm -f $RUN/learn.region
 				fi
-				if [ "$l_tgt" != - ]; then
-					TARGET=$l_tgt; TARGET_SRC=$l_src; SERVER=$l_srv; EDGE=$l_edge; save_target; dead=0
-					logger -t netmode "game server$(gfor) $l_srv -> probe target $TARGET ($TARGET_SRC; edge $EDGE)"
+				if [ "$l_gw" != "$GW" ]; then
+					# the game WAN changed while it learned: it learns again through the new one (below)
+					:
+				elif [ "$l_tgt" != - ]; then
+					TARGET=$l_tgt; TARGET_SRC=$l_src; SERVER=$l_srv; EDGE=$l_edge; TGW=$l_gw; save_target; dead=0
+					logger -t netmode "game server$(gfor) $l_srv -> probe target $TARGET ($TARGET_SRC; edge $EDGE; through $TGW)"
 					# a more game's new probe target: measure the WANs to it now and pick its game WAN by it
 					[ "$ACTIVE" = main ] || { last_probe=0; pick_fresh=1; }
 				else
-					SERVER=$l_srv; save_target
-					logger -t netmode "game server$(gfor) $l_srv: neither it nor the routers in front of it answer ping; keeping $TARGET"
+					# an edge router learned through another WAN is on another path: forgotten
+					[ "$TGW" = "$l_gw" ] || EDGE=-
+					SERVER=$l_srv; TGW=$l_gw; save_target
+					logger -t netmode "game server$(gfor) $l_srv: neither it nor the routers in front of it answer ping through $l_gw; keeping $TARGET"
 				fi
 			fi
 		fi
-		if [ $playing = 1 ] && [ "$top_dst" != - ] && [ "$top_b" -ge "$LEARN_MIN" ] && [ "$top_dst" != "$SERVER" ] &&
-				[ "$top_dst" != "$l_asked" ] && ! { [ -n "$LP" ] && kill -0 "$LP" 2>/dev/null; }; then
-			# the new server and its region right away (a fraction of a second; probe rounds must not look up the
-			# previous server meanwhile); the ping target follows when the traceroute is done
-			l_asked=$top_dst; SERVER=$top_dst; r_looked=$top_dst; save_target
-			if [ "$REGION_PROBE" = 1 ] && regions_fresh; then
-				set_region "$(/usr/libexec/netmode/regions lookup "$top_dst" 2>/dev/null)"
+		# a new server, or the same one through another game WAN (the target and edge router depend on the path)
+		if [ $playing = 1 ] && [ "$top_dst" != - ] && [ "$top_b" -ge "$LEARN_MIN" ] &&
+				{ [ "$top_dst" != "$SERVER" ] || [ "$GW" != "$TGW" ]; } &&
+				[ "$top_dst@$GW" != "$l_asked" ] && ! { [ -n "$LP" ] && kill -0 "$LP" 2>/dev/null; }; then
+			l_asked=$top_dst@$GW
+			if [ "$top_dst" != "$SERVER" ]; then
+				# the new server and its region right away (a fraction of a second; probe rounds must not look up the
+				# previous server meanwhile); the ping target follows when the traceroute is done
+				SERVER=$top_dst; r_looked=$top_dst; save_target
+				if [ "$REGION_PROBE" = 1 ] && regions_fresh; then
+					set_region "$(/usr/libexec/netmode/regions lookup "$top_dst" 2>/dev/null)"
+				fi
 			fi
-			learn "$top_dst" "$(dev_of "$GW")" "$ACTIVE" & LP=$!
+			learn "$top_dst" "$(dev_of "$GW")" "$ACTIVE" "$GW" & LP=$!
 		fi
 
 		# match reports, per device: a match runs from its first busy tick to its last one and ends after

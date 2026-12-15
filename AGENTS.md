@@ -303,6 +303,12 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
   - **What it does, part 2:** Tailscale's own traffic has the bypass mark `0x80000/0xff0000`, which Tailscale's rule (pref 1310) sends to the main table, where `wan1` had the lowest metric. Rules at pref `1300 + id` (`fwmark 0x80000|mark/0xff3f00 lookup <id>`) send it to the WAN mwan3 chose.
   - `uninstall.sh` removes both.
   - Probe results for plain WANs before 2026-12-16 may have measured the wrong modem. Relay probes went through the tunnel and were right.
+- **The probe target belongs to the game WAN it was learned through.**
+  - The target file (`target`, `target.<id>`) has a fifth field, `TGW`: that game WAN.
+  - While someone plays, the daemon learns again when the server is new *or* the game WAN differs from `TGW`. `l_asked` is `server@gw`, so each pair is asked once.
+  - A learn result that comes back after the game WAN changed is dropped, and learning starts again through the new one.
+  - `fallback_target` skips an edge router learned through another WAN.
+  - Why (2026-12-16): the edge learned on `wan1` was YemenNet's own border router. After a switch to a relay mid-match, the fallback would have pinged it from Europe, and the overlay would have shown a number unrelated to the game. An old 4-field file reads as `TGW=-`, which makes the daemon learn once more.
 
 ### Router layout (paths only)
 
@@ -376,6 +382,7 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
   - This was checked by checksum on 2026-12-14 for every file under `files/`. The two relaywatch files differ only by a trailing newline.
   - On 2026-12-16, `clear_game_wan` was deployed: `netmode-daemon` and `settings.js` were copied over, and only `/etc/init.d/netmode` was restarted. The old copies are in `/root/netmode-bak-20261216/` on the router. It was committed and pushed the same day in `0478f64`.
   - Later that day, `guard_out` was deployed the same way (the daemon only, after a match ended). The previous daemon is `/root/netmode-bak-20261216/netmode-daemon.clear_game_wan`. It touches `netmode-daemon`, `uninstall.sh`, the README and this file, and was committed and pushed the same day.
+  - Then, the same night, the probe target learned again per game WAN (`TGW`). Daemon only; the previous daemon is `/root/netmode-bak-20261216/netmode-daemon.guard_out`. Deployed at 01:21 after a match ended, then committed and pushed.
   - `/etc/config/netmode` is the site's own config.
   - The router's overlay download is one build older than `overlay\dist`. It lacks the 2026-11-13 change that also matches the game's process name with a suffix.
 - **WANs:**
