@@ -364,9 +364,9 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
   - the README for all of it.
 
   A follow-up commit replaced the router's real LAN address in the deploy scripts' example comments with a placeholder.
-- **The router runs what's committed, plus one uncommitted change.**
+- **The router runs exactly what's committed.**
   - This was checked by checksum on 2026-12-14 for every file under `files/`. The two relaywatch files differ only by a trailing newline.
-  - On 2026-12-16, `clear_game_wan` was deployed: `netmode-daemon` and `settings.js` were copied over, and only `/etc/init.d/netmode` was restarted. The old copies are in `/root/netmode-bak-20261216/` on the router. The change touches `netmode-daemon`, `settings.js`, `files/etc/config/netmode`, the README and this file. It isn't committed yet (rule 8).
+  - On 2026-12-16, `clear_game_wan` was deployed: `netmode-daemon` and `settings.js` were copied over, and only `/etc/init.d/netmode` was restarted. The old copies are in `/root/netmode-bak-20261216/` on the router. It was committed and pushed the same day in `0478f64`.
   - `/etc/config/netmode` is the site's own config.
   - The router's overlay download is one build older than `overlay\dist`. It lacks the 2026-11-13 change that also matches the game's process name with a suffix.
 - **WANs:**
