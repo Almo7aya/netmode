@@ -107,6 +107,57 @@ guard_relays() {
 	done
 }
 
+# The router's own traffic tied to one WAN: the probes and live pings (ping -I), the traceroute to a game server and
+# each relay's engarde paths (a socket bound per WAN) leave with that WAN's source address. mwan3's rules would give
+# them another WAN's mark (game mode, balancing); the kernel then finds no route through that WAN's gateway for the
+# bound device and sends the packet on-link, to whichever modem answers ARP for the internet address: a probe of one
+# WAN measured another modem, a relay path could ride the wrong one. So a chain ahead of mwan3_hook (mangle OUTPUT
+# netmode_out) gives the router's ICMP, traceroute UDP (33434-33534) and UDP to the engarde servers the mark of the WAN
+# whose address they carry. Tailscale's own traffic has its bypass mark (0x80000/0xff0000), which Tailscale's ip rule
+# (pref 1310) sends to the main table, where the first WAN's default route wins whatever mwan3 marked: one rule per
+# WAN ahead of it (pref 1300 + id) sends bypass + mwan3 mark to that WAN's mwan3 table. Rebuilt every minute when the
+# addresses or marks changed; the jump is put back in front of mwan3_hook whenever an mwan3 restart moved it.
+OUT_SIG=""; out_ts=0
+guard_out() {
+	local w a m e s f sig="" srv="" id
+	if [ $((now - out_ts)) -ge 60 ] || ! iptables -t mangle -S netmode_out >/dev/null 2>&1; then
+		out_ts=$now
+		for w in $WANS; do
+			a=$(ifstatus "$w" 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+			m=$(iptables -t mangle -S "mwan3_iface_in_$w" 2>/dev/null |
+				sed -n "s/.*--comment $w -j MARK --set-xmark \(0x[0-9a-f]*\)\/0x3f00.*/\1/p" | tail -n 1)
+			[ -n "$a" ] && [ -n "$m" ] && sig="$sig $a=$m"
+		done
+		for f in $(uci -q get netmode.main.relay_engarde); do
+			srv="$srv $(sed -n 's/^[[:space:]]*dstAddr:[[:space:]]*"\{0,1\}\([^" ]*\).*/\1/p' "${f#*:}" 2>/dev/null)"
+		done
+		sig="$sig |$(echo $srv)"
+		if [ "$sig" != "$OUT_SIG" ] || ! iptables -t mangle -S netmode_out >/dev/null 2>&1; then
+			iptables -t mangle -N netmode_out 2>/dev/null || iptables -t mangle -F netmode_out
+			for e in ${sig%%|*}; do
+				a=${e%=*}; m=${e#*=}
+				iptables -t mangle -A netmode_out -s "$a" -p icmp -j MARK --set-xmark "$m/0x3f00"
+				iptables -t mangle -A netmode_out -s "$a" -p udp --dport 33434:33534 -j MARK --set-xmark "$m/0x3f00"
+				for s in ${sig#*|}; do
+					iptables -t mangle -A netmode_out -s "$a" -d "${s%:*}" -p udp --dport "${s##*:}" -j MARK --set-xmark "$m/0x3f00"
+				done
+				# Tailscale: only while its bypass rule is there
+				id=$(($m >> 8))
+				ip rule show pref 1310 2>/dev/null | grep -q 'fwmark 0x80000/0xff0000 lookup main' &&
+					! ip rule show pref $((1300 + id)) 2>/dev/null | grep -q . &&
+					ip rule add pref $((1300 + id)) fwmark "$(printf '0x%x' $((0x80000 | $m)))/0xff3f00" lookup "$id"
+			done
+			[ -n "$OUT_SIG" ] || logger -t netmode "the router's own per-WAN traffic (probes, traceroute, relay paths) keeps its WAN's mwan3 mark:${sig%%|*}"
+			OUT_SIG=$sig
+		fi
+	fi
+	[ "$(iptables -t mangle -S OUTPUT 2>/dev/null | sed -n 2p)" = "-A OUTPUT -j netmode_out" ] || {
+		while iptables -t mangle -D OUTPUT -j netmode_out 2>/dev/null; do :; done
+		iptables -t mangle -I OUTPUT 1 -j netmode_out
+	}
+	return 0
+}
+
 # the active game's settings ($ACTIVE: main or a game section id): GW_MODE CANDS THRESH MATCH_THRESH LEARN_MIN
 eff_conf() {
 	case " $GAMES " in *" $ACTIVE "*) ;; *) ACTIVE=main ;; esac
@@ -735,6 +786,7 @@ case "$last_game" in ''|*[!0-9]*) last_game=0 ;; esac
 [ "$EFF" = game ] || EFF=all
 case "$MODE" in game) EFF=game ;; all) EFF=all ;; esac
 apply_sets; started=1
+guard_out
 load_names
 logger -t netmode "start: mode $MODE ($EFF), game $(gtitle "$ACTIVE"), game WAN $GW, devices $GAME_IPS, probe target $TARGET ($TARGET_SRC)${GAMES:+, more games: $GAMES}"
 BUSY=""; MBUSY=""; lag=0; last_alert=0; mbetter=0; last_suggest=0; src=""; move_rest=0; pick_fresh=0
@@ -792,6 +844,7 @@ while true; do
 			[ "${kv#*=}" -ge "$MATCH_THRESH" ] && MBUSY="$MBUSY ${kv%%=*}"
 		done
 		guard_relays
+		guard_out
 	fi
 	playing=0; [ $((now - last_game)) -lt "$HOLD" ] && playing=1
 	# the game that played last (the dashboard's "last played")

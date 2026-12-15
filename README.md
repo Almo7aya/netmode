@@ -26,6 +26,12 @@ too, without counting as a game.)
 When game mode starts or the game WAN changes, the connections already running on that WAN, other than the gaming
 devices' own, are moved off it too (`clear_game_wan`); mwan3 alone would leave them there until they end.
 
+The router's own traffic that belongs to one WAN keeps that WAN: netmode's probes and live pings, its traceroute
+and a relay's engarde paths (a chain `netmode_out` ahead of mwan3 gives them the mark of the WAN whose address
+they carry). Otherwise game mode or the balancing could mark them for another WAN, and the kernel would send
+them out on-link, to whichever modem answers ARP: a probe of one WAN would measure another. Tailscale's own
+traffic, which Tailscale's routing rule otherwise keeps on the first WAN, follows mwan3 like everything else.
+
 - **Detection** — every 10 s netmode reads the gaming devices' UDP uploads to the **game ports** (`game_port`, by
   default 7777: The Finals' match servers) from conntrack. Nothing else counts: a VPN tunnel, voice chat or a
   download is never taken for a game. From 8 KB per 10 s a device counts as playing, so game mode is on as soon as
@@ -310,8 +316,11 @@ the more games, `active` for the current game, `last` for the one that played la
 
 ## Known limits
 
-- Connections keep the WAN they started on (mwan3 connmarks): when game mode starts, other devices' running
-  downloads stay on the game WAN until they finish; new connections move.
+- Connections keep the WAN they started on (mwan3 connmarks). `clear_game_wan` moves the other devices' running
+  connections off the game WAN when game mode takes it (a TCP one breaks once and reconnects); the gaming
+  devices' own non-game connections that started on the game WAN stay there until they end.
+- A game server may not answer ping through every WAN or relay: the probes then show no reply for that WAN
+  although it works, and the comparison falls back to the WANs that do answer.
 - The region comparison covers servers in Google Cloud and AWS; others are compared by ping.
 - More games are recognised by their ports only. Minecraft Realms doesn't document its ports and moves a Realm to
   another server and port when it restarts; `30000-30999` covers the ones seen so far.

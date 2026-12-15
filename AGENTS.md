@@ -295,6 +295,14 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
   - It skips the gaming devices' own flows, the relays' engarde server (`relay_engarde`) and private destinations. The log line is "game mode on <wan>: moved N connections…".
   - UDP carries on from the new public IP; TCP breaks once and reconnects. `clear_game_wan 0` turns it off.
   - Added 2026-12-16 after the owner saw others on the game WAN. The router's own wg_main tunnel had sat on `wan1` at about 8 Mbit/s during a match.
+- **The router's own per-WAN traffic keeps its WAN** (`guard_out` in the daemon, run at start and every tick, rebuilt every minute when addresses or marks change).
+  - The problem it fixes: `ping -I`, traceroute and engarde's per-WAN sockets leave with one WAN's address. mwan3's OUTPUT hook still ran them through the balancing and game-mode rules, which marked them for another WAN. The kernel then found no route through that WAN's gateway for the bound device and sent the packet on-link, so it reached whichever modem answered ARP for the internet address. Found 2026-12-16:
+    - in game mode, every `wan1` probe and live ping went through the *old* router;
+    - two relay paths depended on ARP luck.
+  - **What it does, part 1:** a chain `netmode_out` (mangle OUTPUT, kept ahead of `mwan3_hook`) marks the router's ICMP, traceroute UDP 33434–33534 and UDP to the `relay_engarde` servers with the mark of the WAN whose source address they carry. The marks are read from `mwan3_iface_in_<wan>`.
+  - **What it does, part 2:** Tailscale's own traffic has the bypass mark `0x80000/0xff0000`, which Tailscale's rule (pref 1310) sends to the main table, where `wan1` had the lowest metric. Rules at pref `1300 + id` (`fwmark 0x80000|mark/0xff3f00 lookup <id>`) send it to the WAN mwan3 chose.
+  - `uninstall.sh` removes both.
+  - Probe results for plain WANs before 2026-12-16 may have measured the wrong modem. Relay probes went through the tunnel and were right.
 
 ### Router layout (paths only)
 
@@ -367,6 +375,7 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
 - **The router runs exactly what's committed.**
   - This was checked by checksum on 2026-12-14 for every file under `files/`. The two relaywatch files differ only by a trailing newline.
   - On 2026-12-16, `clear_game_wan` was deployed: `netmode-daemon` and `settings.js` were copied over, and only `/etc/init.d/netmode` was restarted. The old copies are in `/root/netmode-bak-20261216/` on the router. It was committed and pushed the same day in `0478f64`.
+  - Later that day, `guard_out` was deployed the same way (the daemon only, after a match ended). The previous daemon is `/root/netmode-bak-20261216/netmode-daemon.clear_game_wan`. It touches `netmode-daemon`, `uninstall.sh`, the README and this file, and was committed and pushed the same day.
   - `/etc/config/netmode` is the site's own config.
   - The router's overlay download is one build older than `overlay\dist`. It lacks the 2026-11-13 change that also matches the game's process name with a suffix.
 - **WANs:**
@@ -408,6 +417,7 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
    - A path that answers, but slowly (the congested link above), is *not* caught: relaywatch only looks for replies.
 4. **`wwan`** didn't answer probes on 2026-12-14. This hasn't been looked into, because a WAN check needs the owner's OK.
 5. **THE FINALS' AWS servers:** their port isn't known. The game's own UDP to an AWS region on a high port rides the normal WANs, on purpose.
+6. **The game server doesn't answer ping through every path.** On 2026-12-16, with the probes routed correctly, Embark's server answered through `wan1`–`wan3` but not through `wan4` or either relay. Yet mwan3 had all three up and the relay paths were passing traffic. So in matches those columns show no reply. The reason wasn't tested further, since a WAN check needs the owner's OK.
 
 ### Open items
 
