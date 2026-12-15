@@ -290,6 +290,11 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
   - `nm_vw_<wan>`: voice chat;
   - `nm_xw<n>_<wan>`: the n-th more game.
 - **So switching never restarts mwan3;** only rebuilding the rules does. The build signature sits in `mwan3.nm_gpc_default.netmode_sig`.
+- **The rules steer new connections only.** mwan3 keeps a connection on the WAN it started on.
+  - So when `nm_g_<wan>` turns on (game mode starts, the game WAN changes, or the daemon restarts in game mode), `clear_wan` in the daemon deletes from conntrack every TCP/UDP flow whose reply comes back to that WAN's address. For a relay, it uses the WANs the relay rides on. The next packet is routed again, onto the other WANs.
+  - It skips the gaming devices' own flows, the relays' engarde server (`relay_engarde`) and private destinations. The log line is "game mode on <wan>: moved N connections…".
+  - UDP carries on from the new public IP; TCP breaks once and reconnects. `clear_game_wan 0` turns it off.
+  - Added 2026-12-16 after the owner saw others on the game WAN. The router's own wg_main tunnel had sat on `wan1` at about 8 Mbit/s during a match.
 
 ### Router layout (paths only)
 
@@ -359,8 +364,9 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
   - the README for all of it.
 
   A follow-up commit replaced the router's real LAN address in the deploy scripts' example comments with a placeholder.
-- **The router runs exactly what's committed.**
+- **The router runs what's committed, plus one uncommitted change.**
   - This was checked by checksum on 2026-12-14 for every file under `files/`. The two relaywatch files differ only by a trailing newline.
+  - On 2026-12-16, `clear_game_wan` was deployed: `netmode-daemon` and `settings.js` were copied over, and only `/etc/init.d/netmode` was restarted. The old copies are in `/root/netmode-bak-20261216/` on the router. The change touches `netmode-daemon`, `settings.js`, `files/etc/config/netmode`, the README and this file. It isn't committed yet (rule 8).
   - `/etc/config/netmode` is the site's own config.
   - The router's overlay download is one build older than `overlay\dist`. It lacks the 2026-11-13 change that also matches the game's process name with a suffix.
 - **WANs:**
@@ -406,7 +412,7 @@ The VPS side isn't in this repo; it's in the owner's limiter project (see `AGENT
 ### Open items
 
 1. **The game WAN stays locked to `wan1`.** The owner decided this on 2026-12-14. Don't move it unless they ask. If the relays get faster again, mention it.
-2. **Keep the repo in step with the router.** Commit and push after each deploy, after the scan in rule 8.
+2. **Keep the repo in step with the router.** After a deploy, offer to commit and push; do it once the owner says so, after the scan in rule 8.
 3. **Refresh the router's overlay download:** with the next `deploy.ps1` (the overlay closed), or by copying the exe.
 4. **`relay2`:** follow the provider ticket (in the owner's browser), or ask whether to retire `relay2` now that `relay4` is faster.
    - Its VPS also runs the dashboard and other tunnels, so retiring the relay doesn't mean removing the server.

@@ -26,6 +26,9 @@ config netmode 'main'
 	# list relay_engarde 'relay:/etc/engarde/client.yml'
 	# move running matches when the game WAN changes (the game freezes ~1 s)
 	option move_flows '1'
+	# when game mode takes a WAN, move everyone else's running connections off it (mwan3 keeps a connection on the WAN
+	# it started on; a TCP one breaks once and reconnects on another WAN) | 0: only new connections avoid it
+	option clear_game_wan '1'
 	# 0: only the gaming devices' game UDP uses the game WAN | 1: all their traffic (one public IP for the game's
 	# backend and the match server; their downloads share the game WAN)
 	option game_all_traffic '0'

@@ -39,6 +39,7 @@ load_conf() {
 	# auto candidates default to the normal WANs (a game-only relay is picked by hand unless listed in cands)
 	config_get M_CANDS main cands ""; [ -n "$M_CANDS" ] || M_CANDS=$NORMAL
 	config_get_bool MOVE_FLOWS main move_flows 1
+	config_get_bool CLEAR_WAN main clear_game_wan 1
 	config_get_bool ALL_TRAFFIC main game_all_traffic 0
 	# 'relay:wan1,wan4': the WANs a relay rides on; voice chat (voice_wan 'game') takes the best of them, never the relay
 	config_get DEPENDS main depends ""
@@ -234,6 +235,48 @@ apply_sets() {  # uses $EFF, $GW (the active game's WAN) and every game's WAN
 			if [ "$w" = "$(getv gw "$g")" ]; then set_on "nm_xw${n}_$w"; else set_off "nm_xw${n}_$w"; fi
 		done
 	done
+	# game mode just took a WAN (it started, the game WAN changed, or the daemon restarted in game mode): the running
+	# connections of everyone else leave it
+	ng=""; [ "$EFF" = game ] && ng=$GW
+	[ -n "$ng" ] && [ "$ng" != "$G_ON" ] && [ "$CLEAR_WAN" = 1 ] && clear_wan "$ng"
+	G_ON=$ng
+}
+
+# mwan3 keeps a connection on the WAN it started on, so the rules of game mode only steer new ones: a download, a
+# video stream or the router's own VPN tunnel that started on the game WAN would stay there for the whole session.
+# So when game mode takes WAN $1, the connections leaving through it (through the WANs it rides on, for a relay)
+# go from conntrack, and their next packet is routed again, onto the other WANs. UDP (QUIC, VPN tunnels, calls)
+# carries on from the new public IP; a TCP connection breaks once and its app reconnects. Never the gaming devices'
+# own flows, a relay's transport (the engarde server in relay_engarde) or traffic to private addresses.
+clear_wan() {
+	local ws w a addrs="" skip="" f c
+	ws=$1; case " $GAME_ONLY " in *" $1 "*) ws=$(deps_of "$1") ;; esac
+	for w in $ws; do
+		a=$(ifstatus "$w" 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+		[ -n "$a" ] && addrs="$addrs $a"
+	done
+	[ -n "$addrs" ] || return 0
+	for f in $(uci -q get netmode.main.relay_engarde); do
+		skip="$skip $(sed -n 's/^[[:space:]]*dstAddr:[[:space:]]*"\{0,1\}\([^" ]*\).*/\1/p' "${f#*:}" 2>/dev/null)"
+	done
+	# a flow leaves through a WAN when its reply comes back to that WAN's address (masquerade, or the router's own)
+	c=$(conntrack -L 2>/dev/null | awk -v a=" $addrs " -v ips=" $GAME_IPS " -v sk=" $skip " '
+		$1 == "tcp" || $1 == "udp" {
+			s = ""; d = ""; sp = ""; dp = ""; rd = ""
+			for (i = 4; i <= NF; i++) {
+				if ($i ~ /^src=/) { if (s == "") s = substr($i, 5) }
+				else if ($i ~ /^dst=/) { if (d == "") d = substr($i, 5); else if (rd == "") rd = substr($i, 5) }
+				else if ($i ~ /^sport=/) { if (sp == "") sp = substr($i, 7) }
+				else if ($i ~ /^dport=/) { if (dp == "") dp = substr($i, 7) }
+			}
+			if (!index(a, " " rd " ") || index(ips, " " s " ") || index(sk, " " d ":" dp " ")) next
+			if (d ~ /^(10|127)\./ || d ~ /^192\.168\./ || d ~ /^172\.(1[6-9]|2[0-9]|3[01])\./ || d ~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./) next
+			print $1, s, d, sp, dp
+		}' | while read -r p s d sp dp; do
+			conntrack -D -p "$p" -s "$s" -d "$d" --sport "$sp" --dport "$dp" >/dev/null 2>&1 && echo x
+		done | wc -l)
+	[ "${c:-0}" -gt 0 ] && logger -t netmode "game mode on $1: moved $c connections of other devices and the router off $(echo $ws)"
+	return 0
 }
 
 # device names from DHCP leases and static leases: "ip name" lines in $RUN/names

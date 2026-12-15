@@ -110,6 +110,14 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
+		o = s.taboption('general', form.Flag, 'clear_game_wan', _('Clear the game WAN'),
+			_('When game mode starts or the game WAN changes, move everyone else\'s running connections off it (the ' +
+			  'router\'s own too, such as a VPN tunnel). Calls, QUIC and VPN tunnels carry on from the other WANs; a TCP ' +
+			  'download or page load breaks once and reconnects there. Off: only new connections avoid the game WAN, and ' +
+			  'the running ones stay on it until they end.'));
+		o.default = '1';
+		o.rmempty = false;
+
 		o = s.taboption('general', form.MultiValue, 'wans', _('WANs'),
 			_('Every WAN netmode balances and can use as the game WAN (empty: every mwan3 interface). Changing this rebuilds ' +
 			  'the mwan3 rules (a short interruption for everyone).'));
